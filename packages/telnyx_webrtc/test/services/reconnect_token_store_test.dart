@@ -43,35 +43,21 @@ CredentialConfig _credentialConfig() => CredentialConfig(
       debug: false,
     );
 
-/// In-memory secure-storage stand-in for the reconnect identity backend
-/// (VSDK-1317): the store's security semantics (payload expiry, legacy
-/// plaintext migration) live inside the store, so the fake stays a plain
-/// key-value map.
-class _InMemorySecureStorage implements SecureReconnectStorage {
-  final Map<String, String> values = {};
-
-  @override
-  Future<String?> read(String key) async => values[key];
-
-  @override
-  Future<void> write(String key, String value) async => values[key] = value;
-
-  @override
-  Future<void> delete(String key) async => values.remove(key);
-}
+/// (VSDK-1317) In-memory backend lives next to the store contract so every
+/// suite can reuse it: `InMemorySecureReconnectStorage`.
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('VSDK-418: ReconnectTokenStore', () {
-    late _InMemorySecureStorage secureStorage;
+    late InMemorySecureReconnectStorage secureStorage;
 
     setUp(() {
       // Initialize SharedPreferences with empty values for each test
       SharedPreferences.setMockInitialValues({});
       // Fresh in-memory secure backend per test (VSDK-1317): identity values
       // (token, session id, region) live in secure storage now.
-      secureStorage = _InMemorySecureStorage();
+      secureStorage = InMemorySecureReconnectStorage();
       ReconnectTokenStore.setSecureBackendForTesting(secureStorage);
     });
 
@@ -614,7 +600,9 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       // Fresh in-memory secure backend per test (VSDK-1317): the client's
       // reconnect identity persists through secure storage now.
-      ReconnectTokenStore.setSecureBackendForTesting(_InMemorySecureStorage());
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
       socket = _FakeTxSocket();
       client = TelnyxClient(connectivityChanges: () => const Stream.empty())
         ..txSocket = socket;
@@ -949,7 +937,9 @@ void main() {
       () {
     setUp(() {
       SharedPreferences.setMockInitialValues({});
-      ReconnectTokenStore.setSecureBackendForTesting(_InMemorySecureStorage());
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
     });
 
     test('setReconnectToken stores the token in the secure backend', () async {

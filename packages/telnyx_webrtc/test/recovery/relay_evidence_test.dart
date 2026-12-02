@@ -6,6 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/call_state.dart';
+import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/src/recovery/call_recovery_monitor.dart';
 import 'package:telnyx_webrtc/src/recovery/ice_restart_support.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
@@ -143,6 +144,12 @@ void main() {
 
     setUp(() async {
       SharedPreferences.setMockInitialValues({});
+      // VSDK-1317 review: make reconnect-identity storage deterministic in
+      // this suite - an unmocked secure-storage channel can resolve on the
+      // event loop and race the connect wiring under CI load.
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
       socket = _FakeTxSocket();
       connectivity = StreamController<List<ConnectivityResult>>.broadcast();
       client = TelnyxClient(connectivityChanges: () => connectivity.stream)

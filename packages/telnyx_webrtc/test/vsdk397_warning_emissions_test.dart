@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_warning_codes.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_warning_event.dart';
+import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
@@ -82,6 +83,12 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // VSDK-1317 review: make reconnect-identity storage deterministic in
+    // this suite - an unmocked secure-storage channel can resolve on the
+    // event loop and race the connect wiring under CI load.
+    ReconnectTokenStore.setSecureBackendForTesting(
+      InMemorySecureReconnectStorage(),
+    );
     socket = _FakeTxSocket();
     warnings = <TelnyxWarningEvent>[];
     client = TelnyxClient(connectivityChanges: () => const Stream.empty())

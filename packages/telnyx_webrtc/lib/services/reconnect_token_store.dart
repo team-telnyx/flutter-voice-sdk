@@ -71,6 +71,32 @@ class FlutterSecureReconnectStorage implements SecureReconnectStorage {
   Future<void> delete(String key) => _storage.delete(key: key);
 }
 
+/// In-memory secure-storage stand-in for the reconnect identity backend.
+///
+/// Test-only convenience so any suite can make the reconnect identity
+/// storage deterministic (no platform channel involved) without each one
+/// re-implementing the contract. The store's security semantics (payload
+/// expiry, legacy plaintext migration) live inside the store, so the fake
+/// stays a plain key-value map.
+@visibleForTesting
+class InMemorySecureReconnectStorage implements SecureReconnectStorage {
+  /// Creates the fake with an optionally pre-seeded map.
+  InMemorySecureReconnectStorage({Map<String, String>? seed})
+      : values = seed ?? <String, String>{};
+
+  /// Backing map, exposed so tests can inspect/seed state.
+  final Map<String, String> values;
+
+  @override
+  Future<String?> read(String key) async => values[key];
+
+  @override
+  Future<void> write(String key, String value) async => values[key] = value;
+
+  @override
+  Future<void> delete(String key) async => values.remove(key);
+}
+
 /// Internal serialization of a secret with its persistence metadata.
 class _ReconnectIdentityPayload {
   final String value;
@@ -170,6 +196,42 @@ class ReconnectTokenStore {
     _secureBackend = const FlutterSecureReconnectStorage();
   }
 
+  // ── Resilient backend accessors (VSDK-1317 review) ─────────────
+  //
+  // The reconnect identity is convenience data: every caller already treats
+  // a null/absent identity as "no reattachment available". Storage
+  // failures (e.g. MissingPluginException in a host/test environment
+  // without the plugin) must therefore degrade to "absent" instead of
+  // propagating and changing the connect path's event ordering.
+
+  static Future<String?> _readSecure(String key) async {
+    try {
+      return await _secureBackend.read(key);
+    } catch (e) {
+      GlobalLogger()
+          .w('ReconnectTokenStore: secure read failed for "$key": $e');
+      return null;
+    }
+  }
+
+  static Future<void> _writeSecure(String key, String value) async {
+    try {
+      await _secureBackend.write(key, value);
+    } catch (e) {
+      GlobalLogger()
+          .w('ReconnectTokenStore: secure write failed for "$key": $e');
+    }
+  }
+
+  static Future<void> _deleteSecure(String key) async {
+    try {
+      await _secureBackend.delete(key);
+    } catch (e) {
+      GlobalLogger()
+          .w('ReconnectTokenStore: secure delete failed for "$key": $e');
+    }
+  }
+
   // ── Reconnect token (voice_sdk_id) ────────────────────────────
 
   /// Get the stored reconnect token (voice_sdk_id) when still valid.
@@ -179,16 +241,16 @@ class ReconnectTokenStore {
   static Future<String?> getReconnectToken({int? now}) async {
     await _migrateLegacyPlaintextIfNeeded();
     final payload = _ReconnectIdentityPayload.tryDecode(
-      await _secureBackend.read(_reconnectTokenKey),
+      await _readSecure(_reconnectTokenKey),
     );
     if (payload == null) {
-      await _secureBackend.delete(_reconnectTokenKey);
+      await _deleteSecure(_reconnectTokenKey);
       return null;
     }
 
     final currentTime = now ?? DateTime.now().millisecondsSinceEpoch;
     if (_isExpired(payload, now: currentTime)) {
-      await _secureBackend.delete(_reconnectTokenKey);
+      await _deleteSecure(_reconnectTokenKey);
       return null;
     }
 
@@ -201,7 +263,7 @@ class ReconnectTokenStore {
   /// legacy plain-SharedPreferences copy of the identity is removed.
   static Future<void> setReconnectToken(String token, {int? storedAt}) async {
     final effectiveStoredAt = storedAt ?? DateTime.now().millisecondsSinceEpoch;
-    await _secureBackend.write(
+    await _writeSecure(
       _reconnectTokenKey,
       _ReconnectIdentityPayload(
         value: token,
@@ -220,17 +282,17 @@ class ReconnectTokenStore {
   static Future<String?> getReconnectSessionId({int? now}) async {
     await _migrateLegacyPlaintextIfNeeded();
     final payload = _ReconnectIdentityPayload.tryDecode(
-      await _secureBackend.read(_sessionIdKey),
+      await _readSecure(_sessionIdKey),
     );
     if (payload == null) {
-      await _secureBackend.delete(_sessionIdKey);
+      await _deleteSecure(_sessionIdKey);
       return null;
     }
 
     final currentTime = now ?? DateTime.now().millisecondsSinceEpoch;
     if (currentTime - payload.storedAt > reconnectSessionIdMaxAgeMs) {
       // Stale — clean up
-      await _secureBackend.delete(_sessionIdKey);
+      await _deleteSecure(_sessionIdKey);
       return null;
     }
 
@@ -243,7 +305,7 @@ class ReconnectTokenStore {
     int? storedAt,
   }) async {
     final effectiveStoredAt = storedAt ?? DateTime.now().millisecondsSinceEpoch;
-    await _secureBackend.write(
+    await _writeSecure(
       _sessionIdKey,
       _ReconnectIdentityPayload(
         value: sessionId,
@@ -255,15 +317,26 @@ class ReconnectTokenStore {
   }
 
   /// Check if the reconnect session ID is fresh (within max age).
+  ///
+  /// Expired entries are cleaned up here too, mirroring
+  /// [getReconnectSessionId], so a freshness check never leaves a stale
+  /// payload behind (VSDK-1317 review).
   static Future<bool> isReconnectSessionIdFresh({int? now}) async {
     await _migrateLegacyPlaintextIfNeeded();
     final payload = _ReconnectIdentityPayload.tryDecode(
-      await _secureBackend.read(_sessionIdKey),
+      await _readSecure(_sessionIdKey),
     );
     if (payload == null) return false;
 
     final currentTime = now ?? DateTime.now().millisecondsSinceEpoch;
-    return currentTime - payload.storedAt <= reconnectSessionIdMaxAgeMs;
+    final isFresh =
+        currentTime - payload.storedAt <= reconnectSessionIdMaxAgeMs;
+    if (!isFresh) {
+      // Stale — clean up (parity with getReconnectSessionId).
+      await _deleteSecure(_sessionIdKey);
+      return false;
+    }
+    return true;
   }
 
   // ── Pinned region (VSDK-1197 / VSDK-1128 parity) ─────────────
@@ -271,7 +344,7 @@ class ReconnectTokenStore {
   /// Get the region the stored reconnect identity was persisted under.
   static Future<String?> getReconnectRegion() async {
     await _migrateLegacyPlaintextIfNeeded();
-    return _secureBackend.read(_regionKey);
+    return _readSecure(_regionKey);
   }
 
   /// Store the region the reconnect identity belongs to so a later connect
@@ -279,7 +352,7 @@ class ReconnectTokenStore {
   /// parity: a stale identity would re-anchor the new session on the
   /// previous region's gateway).
   static Future<void> setReconnectRegion(String region) async {
-    await _secureBackend.write(_regionKey, region);
+    await _writeSecure(_regionKey, region);
     await _removeLegacyPlaintextEntries();
   }
 
@@ -289,9 +362,9 @@ class ReconnectTokenStore {
   /// Used when the pinned region changes so a stale identity cannot anchor
   /// the new session on the previous region's gateway (VSDK-1128 parity).
   static Future<void> clearReconnectIdentity() async {
-    await _secureBackend.delete(_reconnectTokenKey);
-    await _secureBackend.delete(_sessionIdKey);
-    await _secureBackend.delete(_regionKey);
+    await _deleteSecure(_reconnectTokenKey);
+    await _deleteSecure(_sessionIdKey);
+    await _deleteSecure(_regionKey);
     await _removeLegacyPlaintextEntries();
   }
 
