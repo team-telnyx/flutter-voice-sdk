@@ -1,3 +1,5 @@
+import 'package:telnyx_webrtc/utils/logging/log_redactor.dart';
+
 /// Log level for the [LogCollector].
 ///
 /// Lower levels include higher levels (i.e. [CollectorLogLevel.debug] captures
@@ -146,8 +148,11 @@ class LogCollector {
   }
 
   /// Matches JSON `"key":"value"` pairs whose key names a credential/secret.
+  /// The key alternation is the shared [LogRedactor.secretKeyAlternation]
+  /// constant (VSDK-1320 review feedback: one source of truth for both the
+  /// collector and the source-level redaction patterns).
   static final RegExp _secretKeyValue = RegExp(
-    r'("(?:login_token|loginToken|passwd|password|sipPassword|sip_password|token|secret)"\s*:\s*")[^"]*(")',
+    r'("(?:' + LogRedactor.secretKeyAlternation + r')"\s*:\s*")[^"]*(")',
     caseSensitive: false,
   );
 

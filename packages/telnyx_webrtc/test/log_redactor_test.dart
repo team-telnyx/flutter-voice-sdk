@@ -181,4 +181,41 @@ void main() {
       await peer.close();
     });
   });
+
+  group('VSDK-1320: shared key constant + hardened patterns (review feedback)',
+      () {
+    test('redacts raw token and secret values (shared key set)', () {
+      const message = 'auth built with token: abc123 and secret=hunter2';
+      final redacted = LogRedactor.redact(message);
+      expect(redacted, contains('token: ***REDACTED***'));
+      expect(redacted, contains('secret=***REDACTED***'));
+      expect(redacted, isNot(contains('abc123')));
+      expect(redacted, isNot(contains('hunter2')));
+    });
+
+    test('redacts JSON values containing escaped quotes in full', () {
+      const message = '{"login_token":"say \\"hi\\" now"}';
+      final redacted = LogRedactor.redact(message);
+      expect(redacted, contains('"login_token":"***REDACTED***"'));
+      expect(redacted, isNot(contains('hi')));
+      expect(redacted, isNot(contains('now')));
+    });
+
+    test('preserves a closing bracket after a raw value', () {
+      const message = 'credentials: [token: abc123]';
+      final redacted = LogRedactor.redact(message);
+      expect(redacted, equals('credentials: [token: ***REDACTED***]'));
+    });
+
+    test('redacts the token-login message shape before TxSocket send', () {
+      const message =
+          'Token Login Message {"method":"verto.login","params":{"login_token":"tok-77","grant_type":"password"}}';
+      final redacted = LogRedactor.redact(message);
+      expect(redacted, startsWith('Token Login Message '));
+      expect(redacted, contains('"login_token":"***REDACTED***"'));
+      expect(redacted, isNot(contains('tok-77')));
+      // grant_type is a grant-type name, not a credential: untouched.
+      expect(redacted, contains('"grant_type":"password"'));
+    });
+  });
 }
