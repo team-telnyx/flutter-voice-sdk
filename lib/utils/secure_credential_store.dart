@@ -1,4 +1,5 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Stores credential secrets in [FlutterSecureStorage] (iOS Keychain, Android
 /// EncryptedSharedPreferences) instead of plain SharedPreferences, whose
@@ -41,6 +42,56 @@ class SecureCredentialStore {
   Future<void> clear() async {
     for (final key in legacyPlainTextKeys) {
       await _storage.delete(key: key);
+    }
+  }
+
+  /// Secure-storage key for the SIP token of the profile named [name].
+  static String profileTokenKey(String name) => 'profile:$name:token';
+
+  /// Secure-storage key for the SIP password of the profile named [name].
+  static String profileSipPasswordKey(String name) =>
+      'profile:$name:sipPassword';
+
+  /// Secure-storage key for the push notification token of the profile named
+  /// [name].
+  static String profileNotificationTokenKey(String name) =>
+      'profile:$name:notificationToken';
+
+  /// Every profile-scoped secret key stored for the profile named [name].
+  static List<String> profileSecretKeys(String name) => <String>[
+    profileTokenKey(name),
+    profileSipPasswordKey(name),
+    profileNotificationTokenKey(name),
+  ];
+
+  /// Deletes every profile-scoped secret key stored for [name].
+  Future<void> deleteProfileSecrets(String name) async {
+    for (final key in profileSecretKeys(name)) {
+      await _storage.delete(key: key);
+    }
+  }
+
+  /// One-time startup migration for credentials stored by app versions that
+  /// predate the flutter_secure_storage migration: each legacy plaintext
+  /// SharedPreferences key is moved into secure storage (when secure storage
+  /// does not already hold a newer value) and then removed, so plaintext
+  /// copies do not linger in unencrypted storage or in Android cloud backups.
+  ///
+  /// Runs at startup (see [ProfileProvider]) because pre-migration installs
+  /// that auto-login without re-saving never trigger the save-or-clear
+  /// purges.
+  Future<void> migrateLegacyPlainTextCredentials(
+    SharedPreferences prefs,
+  ) async {
+    for (final key in legacyPlainTextKeys) {
+      final value = prefs.getString(key);
+      if (value == null) continue;
+      if (value.isNotEmpty) {
+        if (await read(key) == null) {
+          await write(key, value);
+        }
+      }
+      await prefs.remove(key);
     }
   }
 }
