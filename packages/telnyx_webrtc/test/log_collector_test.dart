@@ -514,12 +514,12 @@ void main() {
       final collector = newCollector()..start();
       collector.addEntry(
         level: 'info',
-        message: 'voice_sdk_id is redacted from URLs and logs (VSDK-1319)',
+        message: 'voice_sdk_id is redacted from logs (VSDK-1319)',
       );
       final logs = collector.drain();
       expect(
         logs[0]['message'],
-        equals('voice_sdk_id is redacted from URLs and logs (VSDK-1319)'),
+        equals('voice_sdk_id is redacted from logs (VSDK-1319)'),
       );
     });
 
@@ -549,6 +549,58 @@ void main() {
         logs[0]['message'],
         equals('the voice_sdk_id field was dropped from the URL'),
       );
+    });
+
+    test('redacts the VoiceSdkID :: INFO log form', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'VoiceSdkID :: vsid-info-1',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('VoiceSdkID :: ***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-info-1')));
+    });
+
+    test('redacts the spaced Voice SDK ID: INFO log form', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'Voice SDK ID: vsid-info-2',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('Voice SDK ID: ***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-info-2')));
+    });
+
+    test('redacts voice_sdk_id from a logged WebSocket URL', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message:
+            'connecting to WebSocket wss://rtc.example.com/socket?voice_sdk_id=vsid-url',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('voice_sdk_id=***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-url')));
+    });
+
+    test('LogCollector.stripVoiceSdkIdFromUrl strips the query param only', () {
+      final stripped = LogCollector.stripVoiceSdkIdFromUrl(
+        'wss://rtc.example.com/socket?voice_sdk_id=vsid-strip&x=1',
+      );
+      expect(stripped, isNot(contains('voice_sdk_id')));
+      expect(stripped, contains('wss://rtc.example.com/socket?x=1'));
+
+      final bare = LogCollector.stripVoiceSdkIdFromUrl(
+        'wss://rtc.example.com/socket?voice_sdk_id=vsid-strip',
+      );
+      expect(bare, equals('wss://rtc.example.com/socket'));
+
+      final unchanged = LogCollector.stripVoiceSdkIdFromUrl(
+        'wss://rtc.example.com/socket?other=1',
+      );
+      expect(unchanged, equals('wss://rtc.example.com/socket?other=1'));
     });
   });
 }

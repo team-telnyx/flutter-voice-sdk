@@ -152,11 +152,13 @@ class LogCollector {
     caseSensitive: false,
   );
 
-  /// Matches raw (non-JSON) `voice_sdk_id: value` occurrences produced by Dart
-  /// map `toString()` interpolation (keys unquoted), e.g. PushMetaData logs
-  /// (VSDK-1319: the reconnect identity never reaches uploaded call reports).
+  /// Matches raw (non-JSON) reconnect-identity markers — the Dart map
+  /// `toString()` form (`voice_sdk_id: x` / `voiceSdkId: x`), the
+  /// client-ready INFO form (`VoiceSdkID :: x`), and the received-message
+  /// INFO form (`Voice SDK ID: x`) — so the value never reaches collected
+  /// logs or uploaded call reports (VSDK-1319 review).
   static final RegExp _voiceSdkIdRawValue = RegExp(
-    r'((?:voice_sdk_id|voiceSdkId)\s*[:=]\s*)([^\s,}\)"]+)',
+    r'((?:voice[ _]?sdk[ _]?id)\s*[:=]+\s*)([^\s,}\)"]+)',
     caseSensitive: false,
   );
 
@@ -168,6 +170,30 @@ class LogCollector {
     }).replaceAllMapped(_secretKeyValue, (match) {
       return '${match[1]}***REDACTED***${match[2]}';
     });
+  }
+
+  /// Returns [url] with its `voice_sdk_id` query parameter removed, so the
+  /// reconnect identity is never printed in log lines or stored in structured
+  /// report metadata. The routing param itself stays on the URL used to
+  /// connect (VSDK-1319 review). Falls back to [url] when it cannot be parsed
+  /// as a URI.
+  static String stripVoiceSdkIdFromUrl(String url) {
+    try {
+      final uri = Uri.parse(url);
+      if (!uri.queryParameters.containsKey('voice_sdk_id')) {
+        return url;
+      }
+      final params = Map<String, String>.from(uri.queryParameters);
+      params.remove('voice_sdk_id');
+      // An empty map REMOVES the query (null would preserve it), but a
+      // present-but-empty query renders as a dangling '?' — trim it.
+      final stripped = uri.replace(queryParameters: params).toString();
+      return stripped.endsWith('?')
+          ? stripped.substring(0, stripped.length - 1)
+          : stripped;
+    } catch (_) {
+      return url;
+    }
   }
 
   static bool _isSensitiveKey(String key) {
