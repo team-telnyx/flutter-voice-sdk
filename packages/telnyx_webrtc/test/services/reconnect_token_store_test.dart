@@ -599,8 +599,8 @@ void main() {
     });
 
     test(
-        'Connect with fresh stored identity and live-call marker adds '
-        'voice_sdk_id to URL', () async {
+        'Connect with fresh stored identity and live-call marker keeps '
+        'voice_sdk_id out of the URL (VSDK-1319)', () async {
       // Reattach requires explicit recoverable evidence: a persisted recovery
       // marker with live calls (VSDK-1197 review). Freshness alone is never
       // intent, so seed marker + identity + matching region.
@@ -614,12 +614,15 @@ void main() {
       client.connectWithCredential(_credentialConfig());
       await pumpEventQueue();
 
-      expect(client.txSocket.hostAddress, contains('voice_sdk_id=sess-123'));
+      // VSDK-1319: the reconnect identity never rides on the URL. The Verto
+      // login `sessid` identifies the reattach instead.
+      expect(client.txSocket.hostAddress, isNot(contains('voice_sdk_id')));
     });
 
     test(
         'Connect with fresh stored identity but no recovery marker stays '
-        'fresh (VSDK-1197 review)', () async {
+        'fresh (VSDK-1197 review; identity stays out of the URL, VSDK-1319)',
+        () async {
       // A timestamp written by every successful REGED is not, on its own,
       // evidence of a session to reattach: no marker, no attach fields.
       await ReconnectTokenStore.setReconnectRegion('auto');
@@ -631,19 +634,21 @@ void main() {
       expect(client.txSocket.hostAddress, isNot(contains('voice_sdk_id')));
     });
 
-    test('Connect without stored session ID does not add voice_sdk_id',
-        () async {
+    test(
+        'Connect without stored session ID never adds voice_sdk_id '
+        '(VSDK-1319)', () async {
       client.connectWithCredential(_credentialConfig());
       await pumpEventQueue();
 
       expect(client.txSocket.hostAddress, isNot(contains('voice_sdk_id')));
     });
 
-    test('Reconnect path reuses the stored voice_sdk_id', () async {
-      // The reconnect flow routes back through connectWithCredential, so a
-      // stored fresh session id is injected on reconnect too. Reattach
-      // requires explicit recoverable evidence (marker with live calls,
-      // VSDK-1197 review).
+    test(
+        'Reconnect path keeps the stored voice_sdk_id out of the URL '
+        '(VSDK-1319)', () async {
+      // The reconnect flow routes back through connectWithCredential. The
+      // stored identity is never injected into the URL (VSDK-1319); the
+      // Verto login `sessid` identifies the reattach instead.
       await ReconnectTokenStore.setReconnectRegion('auto');
       await ReconnectTokenStore.setReconnectSessionId('reconnect-sess');
       await ReconnectTokenStore.setActiveCallsRecoveryMarker(
@@ -656,7 +661,7 @@ void main() {
       expect(socket.connectCount, greaterThanOrEqualTo(1));
       expect(
         client.txSocket.hostAddress,
-        contains('voice_sdk_id=reconnect-sess'),
+        isNot(contains('voice_sdk_id')),
       );
     });
 

@@ -883,9 +883,9 @@ class TelnyxClient {
   /// The startup recovery marker awaiting reattachment (inspection/testing).
   StoredActiveCalls? get pendingReattach => _pendingReattach;
 
-  /// Defensively read a fresh persisted reconnect session id for URL injection.
-  /// Returns null (leaving the URL unchanged) on any storage failure or when
-  /// nothing fresh is stored.
+  /// Defensively read the fresh persisted reconnect session id (used to seed
+  /// PushMetaData for push flows — never the URL, VSDK-1319). Returns null on
+  /// any storage failure or when nothing fresh is stored.
   Future<String?> _resolveReconnectVoiceSdkId() async {
     try {
       return await ReconnectTokenStore.getReconnectSessionId();
@@ -1111,7 +1111,12 @@ class TelnyxClient {
   bool _earlySDP = false;
 
   /// Build the host address with region support
-  String _buildHostAddress(Config config, {String? voiceSdkId}) {
+  ///
+  /// The reconnect identity (voice_sdk_id) is deliberately never appended to
+  /// the WebSocket URL (VSDK-1319): reattachment is identified by the Verto
+  /// login `sessid`, and the identity is excluded from URLs and logs so it
+  /// cannot reach access logs, collected logs, or uploaded call reports.
+  String _buildHostAddress(Config config) {
     // Use the configured server URL instead of hardcoded default
     String baseHost = _serverConfiguration.socketUrl;
 
@@ -1126,13 +1131,6 @@ class TelnyxClient {
       baseHost = '${uri.scheme}://$regionHost:${uri.port}';
 
       GlobalLogger().i('Using region-specific host: $baseHost');
-    }
-
-    // Add voice SDK ID if provided
-    if (voiceSdkId != null) {
-      final uri = Uri.parse(baseHost);
-      final newUri = uri.replace(queryParameters: {'voice_sdk_id': voiceSdkId});
-      baseHost = newUri.toString();
     }
 
     return baseHost;
@@ -1971,18 +1969,14 @@ class TelnyxClient {
       _pushMetaData = pushMetaData;
     }
     try {
-      if (pushMetaData?.voiceSdkId != null) {
-        txSocket.hostAddress =
-            '${_serverConfiguration.socketUrl}?voice_sdk_id=${pushMetaData?.voiceSdkId}';
-        GlobalLogger().i(
-          'Connecting to WebSocket with voice_sdk_id :: ${pushMetaData?.voiceSdkId}',
-        );
-      } else {
-        txSocket.hostAddress = _serverConfiguration.socketUrl;
-        GlobalLogger().i(
-          'TelnyxClient._connectWithCallBack: connecting to WebSocket $_serverConfiguration.socketUrl',
-        );
-      }
+      // The reconnect identity (voice_sdk_id) is never appended to the
+      // WebSocket URL (VSDK-1319): reattachment is identified by the Verto
+      // login `sessid`, and the identity stays out of URLs, logs, and call
+      // reports.
+      txSocket.hostAddress = _serverConfiguration.socketUrl;
+      GlobalLogger().i(
+        'TelnyxClient._connectWithCallBack: connecting to WebSocket $_serverConfiguration.socketUrl',
+      );
       txSocket
         ..onOpen = () {
           if (!_isActiveConnectionGeneration(connectionGeneration)) {
@@ -2098,22 +2092,15 @@ class TelnyxClient {
         LogLevel.info,
         'connecting to WebSocket $_serverConfiguration.socketUrl',
       );
-    // Defensively read a fresh persisted reconnect session id (VSDK-418) and
-    // inject it as voice_sdk_id before the initial connection — but only for
-    // a real reattach (push answer, recovery reconnect, or a cold start
-    // inside the 90 s window). Fresh logins stay clean so the configured
-    // region decides the gateway (VSDK-1197).
+    // The reconnect identity (voice_sdk_id / persisted session id) is never
+    // appended to the WebSocket URL (VSDK-1319): reattachment is identified
+    // by the Verto login `sessid`, and the identity stays out of URLs, logs,
+    // and call reports. Fresh logins keep the configured region's gateway.
     unawaited(() async {
       await _dropReconnectIdentityIfRegionChanged(tokenConfig);
-      final String? resolvedVoiceSdkId = await _isReattachConnect()
-          ? (_pushMetaData?.voiceSdkId ?? await _resolveReconnectVoiceSdkId())
-          : null;
       if (!_isActiveConnectionGeneration(connectionGeneration)) return;
       try {
-        final hostAddress = _buildHostAddress(
-          tokenConfig,
-          voiceSdkId: resolvedVoiceSdkId,
-        );
+        final hostAddress = _buildHostAddress(tokenConfig);
         _wireSocketAndConnect(
           connectionGeneration: connectionGeneration,
           hostAddress: hostAddress,
@@ -2161,22 +2148,15 @@ class TelnyxClient {
     _logger
       ..setLogLevel(credentialConfig.logLevel)
       ..log(LogLevel.info, 'connect()');
-    // Defensively read a fresh persisted reconnect session id (VSDK-418) and
-    // inject it as voice_sdk_id before the initial connection — but only for
-    // a real reattach (push answer, recovery reconnect, or a cold start
-    // inside the 90 s window). Fresh logins stay clean so the configured
-    // region decides the gateway (VSDK-1197).
+    // The reconnect identity (voice_sdk_id / persisted session id) is never
+    // appended to the WebSocket URL (VSDK-1319): reattachment is identified
+    // by the Verto login `sessid`, and the identity stays out of URLs, logs,
+    // and call reports. Fresh logins keep the configured region's gateway.
     unawaited(() async {
       await _dropReconnectIdentityIfRegionChanged(credentialConfig);
-      final String? resolvedVoiceSdkId = await _isReattachConnect()
-          ? (_pushMetaData?.voiceSdkId ?? await _resolveReconnectVoiceSdkId())
-          : null;
       if (!_isActiveConnectionGeneration(connectionGeneration)) return;
       try {
-        final hostAddress = _buildHostAddress(
-          credentialConfig,
-          voiceSdkId: resolvedVoiceSdkId,
-        );
+        final hostAddress = _buildHostAddress(credentialConfig);
         _wireSocketAndConnect(
           connectionGeneration: connectionGeneration,
           hostAddress: hostAddress,

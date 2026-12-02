@@ -145,19 +145,29 @@ class LogCollector {
     return result;
   }
 
-  /// Matches JSON `"key":"value"` pairs whose key names a credential/secret.
+  /// Matches JSON `"key":"value"` pairs whose key names a credential/secret,
+  /// including the reconnect identity (voice_sdk_id — VSDK-418/VSDK-1319).
   static final RegExp _secretKeyValue = RegExp(
-    r'("(?:login_token|loginToken|passwd|password|sipPassword|sip_password|token|secret)"\s*:\s*")[^"]*(")',
+    r'("(?:login_token|loginToken|passwd|password|sipPassword|sip_password|token|secret|voice_sdk_id|voiceSdkId)"\s*:\s*")[^"]*(")',
+    caseSensitive: false,
+  );
+
+  /// Matches raw (non-JSON) `voice_sdk_id: value` occurrences produced by Dart
+  /// map `toString()` interpolation (keys unquoted), e.g. PushMetaData logs
+  /// (VSDK-1319: the reconnect identity never reaches uploaded call reports).
+  static final RegExp _voiceSdkIdRawValue = RegExp(
+    r'((?:voice_sdk_id|voiceSdkId)\s*[:=]\s*)([^\s,}\)"]+)',
     caseSensitive: false,
   );
 
   /// Redacts values of known sensitive JSON keys from a log [message] so that
   /// credentials/tokens are never captured verbatim.
   static String _redactSecrets(String message) {
-    return message.replaceAllMapped(
-      _secretKeyValue,
-      (match) => '${match[1]}***REDACTED***${match[2]}',
-    );
+    return message.replaceAllMapped(_voiceSdkIdRawValue, (match) {
+      return '${match[1]}***REDACTED***';
+    }).replaceAllMapped(_secretKeyValue, (match) {
+      return '${match[1]}***REDACTED***${match[2]}';
+    });
   }
 
   static bool _isSensitiveKey(String key) {
@@ -165,7 +175,9 @@ class LogCollector {
     return lower.contains('password') ||
         lower.contains('passwd') ||
         lower.contains('token') ||
-        lower.contains('secret');
+        lower.contains('secret') ||
+        lower.contains('voice_sdk_id') ||
+        lower.contains('voicesdkid');
   }
 
   /// Redacts sensitive values from a structured log [context] map.
