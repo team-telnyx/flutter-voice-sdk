@@ -32,6 +32,7 @@ import 'package:telnyx_webrtc/utils/logging/custom_logger.dart';
 import 'package:telnyx_webrtc/utils/logging/default_logger.dart';
 import 'package:telnyx_webrtc/utils/logging/log_collector.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
+import 'package:telnyx_webrtc/utils/logging/log_redactor.dart';
 import 'package:telnyx_webrtc/utils/preference_storage.dart';
 import 'package:telnyx_webrtc/utils/version_utils.dart';
 import 'package:telnyx_webrtc/utils/websocket_utils.dart';
@@ -2694,7 +2695,8 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
-    GlobalLogger().i('Token Login Message $jsonLoginMessage');
+    GlobalLogger()
+        .i(LogRedactor.redact('Token Login Message $jsonLoginMessage'));
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
