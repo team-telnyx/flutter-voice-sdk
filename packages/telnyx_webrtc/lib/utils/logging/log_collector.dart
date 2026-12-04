@@ -145,19 +145,55 @@ class LogCollector {
     return result;
   }
 
-  /// Matches JSON `"key":"value"` pairs whose key names a credential/secret.
+  /// Matches JSON `"key":"value"` pairs whose key names a credential/secret,
+  /// including the reconnect identity (voice_sdk_id — VSDK-418/VSDK-1319).
   static final RegExp _secretKeyValue = RegExp(
-    r'("(?:login_token|loginToken|passwd|password|sipPassword|sip_password|token|secret)"\s*:\s*")[^"]*(")',
+    r'("(?:login_token|loginToken|passwd|password|sipPassword|sip_password|token|secret|voice_sdk_id|voiceSdkId)"\s*:\s*")[^"]*(")',
+    caseSensitive: false,
+  );
+
+  /// Matches raw (non-JSON) reconnect-identity markers — the Dart map
+  /// `toString()` form (`voice_sdk_id: x` / `voiceSdkId: x`), the
+  /// client-ready INFO form (`VoiceSdkID :: x`), and the received-message
+  /// INFO form (`Voice SDK ID: x`) — so the value never reaches collected
+  /// logs or uploaded call reports (VSDK-1319 review).
+  static final RegExp _voiceSdkIdRawValue = RegExp(
+    r'((?:voice[ _]?sdk[ _]?id)\s*[:=]+\s*)([^\s,}\)"]+)',
     caseSensitive: false,
   );
 
   /// Redacts values of known sensitive JSON keys from a log [message] so that
   /// credentials/tokens are never captured verbatim.
   static String _redactSecrets(String message) {
-    return message.replaceAllMapped(
-      _secretKeyValue,
-      (match) => '${match[1]}***REDACTED***${match[2]}',
-    );
+    return message.replaceAllMapped(_voiceSdkIdRawValue, (match) {
+      return '${match[1]}***REDACTED***';
+    }).replaceAllMapped(_secretKeyValue, (match) {
+      return '${match[1]}***REDACTED***${match[2]}';
+    });
+  }
+
+  /// Returns [url] with its `voice_sdk_id` query parameter removed, so the
+  /// reconnect identity is never printed in log lines or stored in structured
+  /// report metadata. The routing param itself stays on the URL used to
+  /// connect (VSDK-1319 review). Falls back to [url] when it cannot be parsed
+  /// as a URI.
+  static String stripVoiceSdkIdFromUrl(String url) {
+    try {
+      final uri = Uri.parse(url);
+      if (!uri.queryParameters.containsKey('voice_sdk_id')) {
+        return url;
+      }
+      final params = Map<String, String>.from(uri.queryParameters);
+      params.remove('voice_sdk_id');
+      // An empty map REMOVES the query (null would preserve it), but a
+      // present-but-empty query renders as a dangling '?' — trim it.
+      final stripped = uri.replace(queryParameters: params).toString();
+      return stripped.endsWith('?')
+          ? stripped.substring(0, stripped.length - 1)
+          : stripped;
+    } catch (_) {
+      return url;
+    }
   }
 
   static bool _isSensitiveKey(String key) {
@@ -165,7 +201,9 @@ class LogCollector {
     return lower.contains('password') ||
         lower.contains('passwd') ||
         lower.contains('token') ||
-        lower.contains('secret');
+        lower.contains('secret') ||
+        lower.contains('voice_sdk_id') ||
+        lower.contains('voicesdkid');
   }
 
   /// Redacts sensitive values from a structured log [context] map.
