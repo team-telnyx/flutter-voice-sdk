@@ -628,6 +628,9 @@ void main() {
       client.connectWithCredential(_credentialConfig());
       await pumpEventQueue();
 
+      // VSDK-1319 review: the reconnect identity rides on the URL again
+      // (voice-sdk-proxy routes reconnect/reattach on it) but is never
+      // INFO-logged; LogCollector redaction keeps it out of collected logs.
       expect(client.txSocket.hostAddress, contains('voice_sdk_id=sess-123'));
     });
 
@@ -657,7 +660,8 @@ void main() {
       // The reconnect flow routes back through connectWithCredential, so a
       // stored fresh session id is injected on reconnect too. Reattach
       // requires explicit recoverable evidence (marker with live calls,
-      // VSDK-1197 review).
+      // VSDK-1197 review). The identity is never INFO-logged (VSDK-1319
+      // review); LogCollector redaction keeps it out of collected logs.
       await ReconnectTokenStore.setReconnectRegion('auto');
       await ReconnectTokenStore.setReconnectSessionId('reconnect-sess');
       await ReconnectTokenStore.setActiveCallsRecoveryMarker(

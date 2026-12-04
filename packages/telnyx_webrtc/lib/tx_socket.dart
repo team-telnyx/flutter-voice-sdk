@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:telnyx_webrtc/tx_socket_ping_metrics.dart';
 import 'package:telnyx_webrtc/utils/logging/global_logger.dart';
+import 'package:telnyx_webrtc/utils/logging/log_collector.dart';
 
 /// Message callback for when a message is received
 typedef OnMessageCallback = void Function(dynamic msg);
@@ -34,7 +35,12 @@ class TxSocket with TxSocketPingMetricsMixin {
     final closeCallback = onClose;
 
     try {
-      GlobalLogger().i('TxSocket :: connect : $hostAddress');
+      // The reconnect identity in the URL is never INFO-logged (VSDK-1319
+      // review): strip it from the log line before printing.
+      GlobalLogger().i(
+        'TxSocket :: connect : '
+        '${LogCollector.stripVoiceSdkIdFromUrl(hostAddress)}',
+      );
 
       final socket = await WebSocket.connect(hostAddress);
       if (!_isCurrentAttempt(generation)) {
