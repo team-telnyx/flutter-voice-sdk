@@ -11,6 +11,7 @@ import 'package:telnyx_flutter_webrtc/file_logger.dart';
 import 'package:telnyx_flutter_webrtc/model/call_history_entry.dart';
 import 'package:telnyx_flutter_webrtc/service/call_history_service.dart';
 import 'package:telnyx_flutter_webrtc/utils/background_detector.dart';
+import 'package:telnyx_flutter_webrtc/utils/secure_credential_store.dart';
 import 'package:telnyx_flutter_webrtc/utils/theme.dart';
 import 'package:telnyx_webrtc/call.dart';
 import 'package:telnyx_webrtc/call_manager.dart';
@@ -51,6 +52,7 @@ enum CallStateStatus {
 class TelnyxClientViewModel with ChangeNotifier {
   final logger = Logger();
   final TelnyxClient _telnyxClient = TelnyxClient();
+  final SecureCredentialStore _secureCredentials = SecureCredentialStore();
 
   bool _registered = false;
   bool _connected = false;
@@ -442,15 +444,24 @@ class TelnyxClientViewModel with ChangeNotifier {
     await _clearConfigForAutoLogin();
     final prefs = await SharedPreferences.getInstance();
     if (config is TokenConfig) {
-      await prefs.setString('token', config.sipToken);
+      await _secureCredentials.write(
+        SecureCredentialStore.tokenKey,
+        config.sipToken,
+      );
     } else if (config is CredentialConfig) {
       await prefs.setString('sipUser', config.sipUser);
-      await prefs.setString('sipPassword', config.sipPassword);
+      await _secureCredentials.write(
+        SecureCredentialStore.sipPasswordKey,
+        config.sipPassword,
+      );
     }
     await prefs.setString('sipName', config.sipCallerIDName);
     await prefs.setString('sipNumber', config.sipCallerIDNumber);
     if (config.notificationToken != null) {
-      await prefs.setString('notificationToken', config.notificationToken!);
+      await _secureCredentials.write(
+        SecureCredentialStore.notificationTokenKey,
+        config.notificationToken!,
+      );
     }
     await prefs.setBool('forceRelayCandidate', config.forceRelayCandidate);
   }
@@ -458,13 +469,14 @@ class TelnyxClientViewModel with ChangeNotifier {
   Future<void> _clearConfigForAutoLogin() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('sipUser');
-    await prefs.remove('sipPassword');
-    await prefs.remove('token');
     await prefs.remove('sipName');
     await prefs.remove('sipNumber');
-    await prefs.remove('notificationToken');
     await prefs.remove('forceRelayCandidate');
     await prefs.remove('useTrickleIce');
+    await _secureCredentials.clear();
+    for (final key in SecureCredentialStore.legacyPlainTextKeys) {
+      await prefs.remove(key);
+    }
   }
 
   void observeResponses() {
