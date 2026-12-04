@@ -43,13 +43,22 @@ CredentialConfig _credentialConfig() => CredentialConfig(
       debug: false,
     );
 
+/// (VSDK-1317) In-memory backend lives next to the store contract so every
+/// suite can reuse it: `InMemorySecureReconnectStorage`.
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('VSDK-418: ReconnectTokenStore', () {
+    late InMemorySecureReconnectStorage secureStorage;
+
     setUp(() {
       // Initialize SharedPreferences with empty values for each test
       SharedPreferences.setMockInitialValues({});
+      // Fresh in-memory secure backend per test (VSDK-1317): identity values
+      // (token, session id, region) live in secure storage now.
+      secureStorage = InMemorySecureReconnectStorage();
+      ReconnectTokenStore.setSecureBackendForTesting(secureStorage);
     });
 
     group('reconnect token', () {
@@ -589,6 +598,11 @@ void main() {
 
     setUp(() {
       SharedPreferences.setMockInitialValues({});
+      // Fresh in-memory secure backend per test (VSDK-1317): the client's
+      // reconnect identity persists through secure storage now.
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
       socket = _FakeTxSocket();
       client = TelnyxClient(connectivityChanges: () => const Stream.empty())
         ..txSocket = socket;
@@ -916,6 +930,225 @@ void main() {
       await pumpEventQueue();
 
       expect(await ReconnectTokenStore.getActiveCallsRecoveryMarker(), isNull);
+    });
+  });
+
+  group('VSDK-1317: reconnect identity lives in secure storage with expiry',
+      () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
+    });
+
+    test('setReconnectToken stores the token in the secure backend', () async {
+      await ReconnectTokenStore.setReconnectToken('voice-sdk-id-secure');
+
+      final raw = await ReconnectTokenStore.secureBackendForTesting
+          .read('telnyx-voice-sdk-id');
+      expect(raw, isNotNull);
+      final payload = jsonDecode(raw!) as Map<String, dynamic>;
+      expect(payload['value'], 'voice-sdk-id-secure');
+      expect(payload['expiresAt'], isNotNull);
+    });
+
+    test('getReconnectToken decodes the secure payload value', () async {
+      await ReconnectTokenStore.setReconnectToken('voice-sdk-id-secure');
+
+      expect(
+        await ReconnectTokenStore.getReconnectToken(),
+        'voice-sdk-id-secure',
+      );
+    });
+
+    test('setReconnectToken removes any legacy plaintext copy', () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('telnyx-voice-sdk-id', 'legacy-plaintext-token');
+
+      await ReconnectTokenStore.setReconnectToken('secure-token');
+
+      expect(prefs.getString('telnyx-voice-sdk-id'), isNull);
+      expect(await ReconnectTokenStore.getReconnectToken(), 'secure-token');
+    });
+
+    test('token expires after the 24h TTL and is cleaned up', () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await ReconnectTokenStore.setReconnectToken('tok', storedAt: now);
+
+      // At exactly the TTL boundary the token is still valid.
+      expect(
+        await ReconnectTokenStore.getReconnectToken(
+          now: now + ReconnectTokenStore.reconnectTokenMaxAgeMs,
+        ),
+        'tok',
+      );
+
+      // Past the boundary it is gone.
+      expect(
+        await ReconnectTokenStore.getReconnectToken(
+          now: now + ReconnectTokenStore.reconnectTokenMaxAgeMs + 1,
+        ),
+        isNull,
+      );
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-id'),
+        isNull,
+      );
+    });
+
+    test('legacy plaintext token is migrated and then removed', () async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('telnyx-voice-sdk-id', 'legacy-voice-sdk-id');
+
+      final token = await ReconnectTokenStore.getReconnectToken();
+
+      expect(token, 'legacy-voice-sdk-id');
+      expect(prefs.getString('telnyx-voice-sdk-id'), isNull);
+      final raw = await ReconnectTokenStore.secureBackendForTesting
+          .read('telnyx-voice-sdk-id');
+      final payload = jsonDecode(raw!) as Map<String, dynamic>;
+      expect(payload['value'], 'legacy-voice-sdk-id');
+      expect(payload['expiresAt'], isNotNull);
+    });
+
+    test('legacy plaintext session id migrates with its original timestamp',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final stale = DateTime.now().millisecondsSinceEpoch - (120 * 1000);
+      await prefs.setString('telnyx-voice-sdk-session-id', 'legacy-sess');
+      await prefs.setInt('telnyx-voice-sdk-session-id-stored-at', stale);
+
+      final sessionId = await ReconnectTokenStore.getReconnectSessionId();
+
+      // The migrated identity keeps its original 120s-old timestamp, so it is
+      // already stale (> 90s) and returns null.
+      expect(sessionId, isNull);
+      expect(prefs.getString('telnyx-voice-sdk-session-id'), isNull);
+      expect(prefs.getInt('telnyx-voice-sdk-session-id-stored-at'), isNull);
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-session-id'),
+        isNull,
+      );
+    });
+
+    test('legacy fresh session id migrates and stays usable', () async {
+      final prefs = await SharedPreferences.getInstance();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await prefs.setString('telnyx-voice-sdk-session-id', 'legacy-fresh');
+      await prefs.setInt('telnyx-voice-sdk-session-id-stored-at', now);
+
+      final sessionId = await ReconnectTokenStore.getReconnectSessionId(
+        now: now + (30 * 1000),
+      );
+
+      expect(sessionId, 'legacy-fresh');
+      expect(prefs.getString('telnyx-voice-sdk-session-id'), isNull);
+      expect(prefs.getInt('telnyx-voice-sdk-session-id-stored-at'), isNull);
+    });
+
+    test('clearReconnectIdentity wipes secure entries and legacy plaintext',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      await ReconnectTokenStore.setReconnectToken('tok');
+      await ReconnectTokenStore.setReconnectSessionId('sess');
+      await ReconnectTokenStore.setReconnectRegion('auto');
+      await prefs.setString('telnyx-voice-sdk-id', 'legacy-tok');
+
+      await ReconnectTokenStore.clearReconnectIdentity();
+
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-id'),
+        isNull,
+      );
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-session-id'),
+        isNull,
+      );
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-region'),
+        isNull,
+      );
+      expect(prefs.getString('telnyx-voice-sdk-id'), isNull);
+      expect(await ReconnectTokenStore.getReconnectToken(), isNull);
+      expect(await ReconnectTokenStore.getReconnectSessionId(), isNull);
+      expect(await ReconnectTokenStore.getReconnectRegion(), isNull);
+    });
+
+    test('clearAll wipes both secure identity and the prefs marker', () async {
+      await ReconnectTokenStore.setReconnectToken('tok');
+      await ReconnectTokenStore.setReconnectSessionId('sess');
+      await ReconnectTokenStore.setReconnectRegion('auto');
+      await ReconnectTokenStore.setActiveCallsRecoveryMarker(
+        [StoredActiveCall(id: 'c1', customHeaders: const [])],
+        'sess',
+      );
+
+      await ReconnectTokenStore.clearAll();
+
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-id'),
+        isNull,
+      );
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-region'),
+        isNull,
+      );
+      expect(await ReconnectTokenStore.getActiveCallsRecoveryMarker(), isNull);
+    });
+
+    test('active-calls recovery marker stays in plain SharedPreferences',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      await ReconnectTokenStore.setActiveCallsRecoveryMarker(
+        [StoredActiveCall(id: 'call-1', customHeaders: const [])],
+        'sess-1',
+      );
+
+      expect(prefs.getString('telnyx-voice-sdk-active-calls'), isNotNull);
+      final marker = await ReconnectTokenStore.getActiveCallsRecoveryMarker();
+      expect(marker!.sessionId, 'sess-1');
+    });
+
+    test('malformed secure payload is treated as absent', () async {
+      await ReconnectTokenStore.secureBackendForTesting
+          .write('telnyx-voice-sdk-id', 'not-json');
+
+      expect(await ReconnectTokenStore.getReconnectToken(), isNull);
+      expect(
+        await ReconnectTokenStore.secureBackendForTesting
+            .read('telnyx-voice-sdk-id'),
+        isNull,
+      );
+    });
+  });
+
+  group('VSDK-1317: production secure-storage configuration', () {
+    setUp(() {
+      ReconnectTokenStore.resetSecureBackendForTesting();
+    });
+
+    test(
+        'iOS keychain items are this-device-only '
+        '(excluded from iCloud device backups)', () {
+      final backend = ReconnectTokenStore.secureBackendForTesting
+          as FlutterSecureReconnectStorage;
+      final iosMap = backend.iOptions.toMap();
+      expect(iosMap['accessibility'], 'unlocked_this_device');
+      expect(iosMap['synchronizable'], 'false');
+    });
+
+    test('Android stores entries via EncryptedSharedPreferences', () {
+      final backend = ReconnectTokenStore.secureBackendForTesting
+          as FlutterSecureReconnectStorage;
+      expect(backend.aOptions.toMap()['encryptedSharedPreferences'], 'true');
     });
   });
 }
