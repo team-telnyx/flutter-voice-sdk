@@ -44,15 +44,22 @@ class PushUserVariables {
   PushUserVariables({
     required this.pushNotificationToken,
     required this.pushNotificationProvider,
+    this.pushNotificationEnvironment,
   });
 
   final String pushNotificationToken;
   final String pushNotificationProvider;
+  /// The push environment of the registration to remove, for example
+  /// `production`. Not sent when null.
+  final String? pushNotificationEnvironment;
 
   Map<String, dynamic> toJson() {
+    // Same keys as the login message and the Android and iOS SDKs.
     return <String, dynamic>{
-      'push_notification_token': pushNotificationToken,
+      'push_device_token': pushNotificationToken,
       'push_notification_provider': pushNotificationProvider,
+      if (pushNotificationEnvironment != null)
+        'push_notification_environment': pushNotificationEnvironment,
     };
   }
 }
