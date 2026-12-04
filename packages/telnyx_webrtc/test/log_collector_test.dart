@@ -466,4 +466,141 @@ void main() {
       },
     );
   });
+
+  group('VSDK-1319: reconnect identity redaction', () {
+    LogCollector newCollector() => LogCollector(
+          enabled: true,
+          level: CollectorLogLevel.debug,
+          maxEntries: 100,
+        );
+
+    test('redacts JSON voice_sdk_id values from captured messages', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message:
+            '{"method":"telnyx_rtc.clientReady","voice_sdk_id":"vsid-1","params":{}}',
+      );
+      final logs = collector.drain();
+      expect(logs, hasLength(1));
+      expect(logs[0]['message'], contains('"voice_sdk_id":"***REDACTED***"'));
+      expect(logs[0]['message'], isNot(contains('vsid-1')));
+    });
+
+    test('redacts camelCase voiceSdkId JSON values from captured messages', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'PushMetaData: {"voiceSdkId":"vsid-2","call_id":"c1"}',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('"voiceSdkId":"***REDACTED***"'));
+      expect(logs[0]['message'], isNot(contains('vsid-2')));
+    });
+
+    test('redacts raw (Dart map toString) voice_sdk_id values', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'TelnyxClient._connectWithCallBack: Called. PushMetaData: '
+            '{voice_sdk_id: vsid-3, call_id: c2}',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('voice_sdk_id: ***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-3')));
+    });
+
+    test('leaves innocuous text mentioning voice_sdk_id untouched', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'voice_sdk_id is redacted from logs (VSDK-1319)',
+      );
+      final logs = collector.drain();
+      expect(
+        logs[0]['message'],
+        equals('voice_sdk_id is redacted from logs (VSDK-1319)'),
+      );
+    });
+
+    test('redacts voice_sdk_id from structured context maps', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'reconnect snapshot',
+        context: {'voice_sdk_id': 'vsid-ctx'},
+      );
+      final logs = collector.drain();
+      expect(logs[0]['context'], isNotNull);
+      expect(logs[0]['context']['voice_sdk_id'], equals('***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-ctx')));
+    });
+
+    test(
+        'does not redact words merely containing the substring (no delimiters)',
+        () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'the voice_sdk_id field was dropped from the URL',
+      );
+      final logs = collector.drain();
+      expect(
+        logs[0]['message'],
+        equals('the voice_sdk_id field was dropped from the URL'),
+      );
+    });
+
+    test('redacts the VoiceSdkID :: INFO log form', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'VoiceSdkID :: vsid-info-1',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('VoiceSdkID :: ***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-info-1')));
+    });
+
+    test('redacts the spaced Voice SDK ID: INFO log form', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message: 'Voice SDK ID: vsid-info-2',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('Voice SDK ID: ***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-info-2')));
+    });
+
+    test('redacts voice_sdk_id from a logged WebSocket URL', () {
+      final collector = newCollector()..start();
+      collector.addEntry(
+        level: 'info',
+        message:
+            'connecting to WebSocket wss://rtc.example.com/socket?voice_sdk_id=vsid-url',
+      );
+      final logs = collector.drain();
+      expect(logs[0]['message'], contains('voice_sdk_id=***REDACTED***'));
+      expect(logs[0]['message'], isNot(contains('vsid-url')));
+    });
+
+    test('LogCollector.stripVoiceSdkIdFromUrl strips the query param only', () {
+      final stripped = LogCollector.stripVoiceSdkIdFromUrl(
+        'wss://rtc.example.com/socket?voice_sdk_id=vsid-strip&x=1',
+      );
+      expect(stripped, isNot(contains('voice_sdk_id')));
+      expect(stripped, contains('wss://rtc.example.com/socket?x=1'));
+
+      final bare = LogCollector.stripVoiceSdkIdFromUrl(
+        'wss://rtc.example.com/socket?voice_sdk_id=vsid-strip',
+      );
+      expect(bare, equals('wss://rtc.example.com/socket'));
+
+      final unchanged = LogCollector.stripVoiceSdkIdFromUrl(
+        'wss://rtc.example.com/socket?other=1',
+      );
+      expect(unchanged, equals('wss://rtc.example.com/socket?other=1'));
+    });
+  });
 }

@@ -54,7 +54,9 @@ class ReceivedMessage {
     }
     if (json['voice_sdk_id'] != null) {
       voiceSdkId = json['voice_sdk_id'];
-      GlobalLogger().i('Voice SDK ID: $voiceSdkId');
+      // The reconnect identity is never INFO-logged (VSDK-1319 review);
+      // LogCollector redaction covers the legacy form as a defense.
+      GlobalLogger().i('Voice SDK ID: (redacted)');
     }
   }
 
