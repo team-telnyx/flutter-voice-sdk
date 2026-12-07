@@ -1,3 +1,4 @@
+import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -19,6 +20,7 @@ class TxSocket with TxSocketPingMetricsMixin {
   TxSocket(this.hostAddress);
 
   String hostAddress;
+  CallReportV2Owner? callReportV2Owner;
 
   WebSocket? _socket;
   late OnOpenCallback onOpen;
@@ -28,13 +30,14 @@ class TxSocket with TxSocketPingMetricsMixin {
 
   /// Connect to the WebSocket server
   void connect() async {
+    callReportV2Owner?.socketStarting(hostAddress);
     final generation = ++_connectGeneration;
     final openCallback = onOpen;
     final messageCallback = onMessage;
     final closeCallback = onClose;
 
     try {
-      GlobalLogger().i('TxSocket :: connect : $hostAddress');
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).i('TxSocket :: connect : $hostAddress');
 
       final socket = await WebSocket.connect(hostAddress);
       if (!_isCurrentAttempt(generation)) {
@@ -43,6 +46,7 @@ class TxSocket with TxSocketPingMetricsMixin {
       }
 
       _socket = socket;
+      callReportV2Owner?.socketOpened(hostAddress);
       socket
         ..pingInterval = const Duration(seconds: 10)
         ..timeout(const Duration(seconds: 30));
@@ -54,6 +58,7 @@ class TxSocket with TxSocketPingMetricsMixin {
         (dynamic data) {
           if (!_isActiveSocket(generation, socket)) return;
 
+          callReportV2Owner?.signalingFrame(data, outbound: false);
           // Check if this is a ping/pong message
           if (isPingMessage(data)) {
             handlePingReceived();
@@ -63,6 +68,7 @@ class TxSocket with TxSocketPingMetricsMixin {
         onDone: () {
           if (!_isActiveSocket(generation, socket)) return;
 
+          callReportV2Owner?.socketClosed(code: socket.closeCode, reason: socket.closeReason);
           cleanPingIntervals();
           closeCallback.call(
             socket.closeCode ?? 0,
@@ -85,6 +91,7 @@ class TxSocket with TxSocketPingMetricsMixin {
     } catch (e) {
       if (!_isCurrentAttempt(generation)) return;
 
+      callReportV2Owner?.socketClosed(code: 500, reason: e.toString(), failed: true);
       cleanPingIntervals();
       closeCallback.call(500, e.toString());
     }
@@ -95,9 +102,10 @@ class TxSocket with TxSocketPingMetricsMixin {
     final socket = _socket;
     if (socket != null && socket.readyState == WebSocket.open) {
       socket.add(data);
-      GlobalLogger().i('TxSocket :: Send : ${data?.toString().trim()}');
+      callReportV2Owner?.signalingFrame(data, outbound: true);
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).i('TxSocket :: Send : ${data?.toString().trim()}');
     } else {
-      GlobalLogger().d('WebSocket not connected, message $data not sent');
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).d('WebSocket not connected, message $data not sent');
     }
   }
 
@@ -108,6 +116,7 @@ class TxSocket with TxSocketPingMetricsMixin {
     final socket = _socket;
     _socket = null;
     if (socket != null) {
+      callReportV2Owner?.socketClosed(byClient: true);
       unawaited(socket.close());
     }
   }

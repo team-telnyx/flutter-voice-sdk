@@ -19,12 +19,14 @@ void _disposeTemporaryDeclineClientAfterDisconnect(TelnyxClient client) {
   var disposed = false;
   late final Timer fallbackTimer;
 
-  void disposeOnce() {
+  Future<void> disposeOnce() async {
     if (disposed) return;
 
     disposed = true;
     fallbackTimer.cancel();
-    client.dispose();
+    // Give the V2 telemetry transport a bounded window to drain before the
+    // owner shutdown rejects whatever is still queued.
+    await client.disposeAfterTelemetryFlush();
   }
 
   fallbackTimer = Timer(const Duration(seconds: 10), disposeOnce);
@@ -36,7 +38,7 @@ void _disposeTemporaryDeclineClientAfterDisconnect(TelnyxClient client) {
     }
 
     if (sawOpenConnection && status == ConnectionStatus.disconnected) {
-      disposeOnce();
+      unawaited(disposeOnce());
     }
   };
 }
@@ -50,7 +52,102 @@ class IOSPushNotificationHandler implements PushNotificationHandler {
     _logger.i('[PushNotificationHandler-iOS] Initialize');
     // Set up the listener for events coming from CallKit interactions.
     _setupCallKitListener();
+    _reportPushTokenRegistration();
     _logger.i('[PushNotificationHandler-iOS] Initialize complete.');
+  }
+
+  /// Reports push credential state as the app observes it: the VoIP push
+  /// token (APNs) when one is available, or the provider failure the
+  /// integration observed. Tokens are never included in the observation.
+  Future<void> _reportPushTokenRegistration() async {
+    // Apply the persisted DEV/PROD choice first so the observation leaves on
+    // the telemetry environment the app actually selected.
+    await txClientViewModel.ensureEnvironmentApplied();
+    try {
+      final token = await FlutterCallkitIncoming.getDevicePushTokenVoIP();
+      _logger.i(
+        '[PushNotificationHandler-iOS] VoIP push token available: ${token != null}',
+      );
+      txClientViewModel.telnyxClient.reportPushRegistration(
+        state: token == null ? 'token_unavailable' : 'token_available',
+        provider: 'apns',
+        reason: token == null ? 'integration_observed_no_usable_token' : null,
+      );
+    } catch (e) {
+      _logger.w(
+        '[PushNotificationHandler-iOS] Push token registration failed: $e',
+      );
+      txClientViewModel.telnyxClient.reportPushRegistration(
+        state: 'failed',
+        provider: 'apns',
+        reason: 'registration_error',
+        errorCode: e.toString(),
+      );
+    }
+  }
+
+  /// Reports an explicitly observed interaction on the CallKit surface. The
+  /// event relay is a host-boundary observation, not the CXProviderDelegate
+  /// callback itself, so it is reported with `host_ui`.
+  void _reportSurfaceAction(CallEvent? event) {
+    final metadata = _metadataFromBody(event?.body);
+    if (event?.event == Event.actionCallTimeout) {
+      // flutter_callkit_incoming fires actionCallTimeout when its ring timer
+      // expires — no human acted. Report the notification removal request
+      // with the timeout reason instead of a surface action.
+      unawaited(
+        txClientViewModel.telnyxClient.reportCallNotificationRemovalRequested(
+          surface: 'ios_callkit',
+          uiOwner: 'system_callkit',
+          reason: 'timeout',
+          voiceSdkId: metadata?['voice_sdk_id'],
+          callId: metadata?['call_id'],
+        ),
+      );
+      return;
+    }
+    String? action;
+    switch (event?.event) {
+      case Event.actionCallAccept:
+        action = 'answer';
+        break;
+      case Event.actionCallDecline:
+        action = 'decline';
+        break;
+      case Event.actionCallEnded:
+        action = 'end';
+        break;
+      default:
+        action = null;
+    }
+    if (action == null) {
+      return;
+    }
+    unawaited(
+      txClientViewModel.telnyxClient.reportCallNotificationAction(
+        action: action,
+        surface: 'ios_callkit',
+        uiOwner: 'system_callkit',
+        voiceSdkId: metadata?['voice_sdk_id'],
+        callId: metadata?['call_id'],
+      ),
+    );
+  }
+
+  Map<String, dynamic>? _metadataFromBody(dynamic body) {
+    if (body is! Map) {
+      return null;
+    }
+    final raw = (body['extra'] as Map?)?['metadata'];
+    if (raw is String) {
+      try {
+        final decoded = jsonDecode(raw);
+        return decoded is Map<String, dynamic> ? decoded : null;
+      } catch (_) {
+        return null;
+      }
+    }
+    return raw is Map<String, dynamic> ? raw : null;
   }
 
   void _setupCallKitListener() {
@@ -61,6 +158,10 @@ class IOSPushNotificationHandler implements PushNotificationHandler {
       _logger.i(
         '[PushNotificationHandler-iOS] onEvent: ${event?.event} :: ${event?.body}',
       );
+      unawaited(
+        txClientViewModel.telnyxClient.replayPendingPushReceipts(),
+      );
+      _reportSurfaceAction(event);
       switch (event!.event) {
         case Event.actionCallIncoming:
           // This event means CallKit UI is shown. Metadata is from AppDelegate.
@@ -73,6 +174,15 @@ class IOSPushNotificationHandler implements PushNotificationHandler {
           _logger.i(
             "[PushNotificationHandler-iOS] actionCallIncoming: Received from CallKit. Metadata: ${event.body['extra']['metadata']}",
           );
+          final metadata = _metadataFromBody(event.body);
+          await txClientViewModel.telnyxClient
+              .reportCallNotificationPresentationRequested(
+                surface: 'ios_callkit',
+                uiOwner: 'system_callkit',
+                observationSource: 'notification_api',
+                voiceSdkId: metadata?['voice_sdk_id'],
+                callId: metadata?['call_id'],
+              );
           break;
 
         case Event.actionCallAccept:
@@ -168,6 +278,19 @@ class IOSPushNotificationHandler implements PushNotificationHandler {
                 '[PushNotificationHandler-iOS] actionCallDecline: Temp client attempting to handlePushNotification. Config :: $config',
               );
               if (config != null) {
+                // Apply the persisted environment so the temp decline client
+                // uses the same host the footer shows.
+                tempDeclineClient.setServerConfiguration(
+                  await ConfigHelper.getServerConfigurationFromPrefs(),
+                );
+                await tempDeclineClient.reportCallNotificationAction(
+                  action: 'decline',
+                  surface: 'ios_callkit',
+                  uiOwner: 'system_callkit',
+                  observationSource: 'host_ui',
+                  voiceSdkId: pushMetaData.voiceSdkId,
+                  callId: pushMetaData.callId,
+                );
                 _disposeTemporaryDeclineClientAfterDisconnect(
                   tempDeclineClient,
                 );

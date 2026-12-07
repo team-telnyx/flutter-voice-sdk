@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/gateway_state.dart';
 import 'package:telnyx_webrtc/model/push_notification.dart';
@@ -14,6 +15,7 @@ import 'telnyx_client_test.mocks.dart';
 @GenerateMocks([TelnyxClient])
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  SharedPreferences.setMockInitialValues({});
 
   test('verify that connect updates boolean properly', () {
     final telnyxClient = TelnyxClient();
@@ -116,7 +118,7 @@ void main() {
     },
   );
 
-  test('verify pending answer timeout functionality exists', () {
+  test('verify pending answer timeout functionality exists', () async {
     final telnyxClient = TelnyxClient();
 
     // Create a push metadata with isAnswer = true
@@ -138,7 +140,7 @@ void main() {
     );
 
     // Handle the push notification (this should start the timeout)
-    telnyxClient.handlePushNotification(pushMetaData, credentialConfig, null);
+    await telnyxClient.handlePushNotification(pushMetaData, credentialConfig, null);
 
     // Verify the method doesn't crash - in a real implementation,
     // we'd mock the timer and verify timeout behavior

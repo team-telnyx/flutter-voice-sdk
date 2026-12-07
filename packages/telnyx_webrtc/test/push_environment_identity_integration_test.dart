@@ -65,7 +65,7 @@ void main() {
 
     test('$kind push login and attach retain environment and SDK identity',
         () async {
-      client.handlePushNotification(
+      await client.handlePushNotification(
         PushMetaData(callId: 'incoming', voiceSdkId: 'test-sdk-id'),
         config is CredentialConfig ? config : null,
         config is TokenConfig ? config : null,

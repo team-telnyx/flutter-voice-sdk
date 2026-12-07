@@ -63,3 +63,6 @@ export './model/latency_metrics.dart';
 export './utils/latency_tracker.dart';
 
 export './telnyx_client.dart';
+
+// Optional native Call Report V2 configuration; reporting internals remain in the companion.
+export './utils/call_report_v2.dart' show CallReportV2Options, V2LoginType;

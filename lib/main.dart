@@ -27,6 +27,12 @@ import 'package:telnyx_flutter_webrtc/firebase_options.dart';
 final logger = Logger();
 final txClientViewModel = TelnyxClientViewModel();
 
+/// Single shared instance so the UI footer and every connect path (manual
+/// login, push answer/decline, assistant login) read the same persisted
+/// environment flag. Constructed lazily on first access, after
+/// [WidgetsFlutterBinding.ensureInitialized] has run in main().
+final profileProvider = ProfileProvider();
+
 class AppInitializer {
   static final AppInitializer _instance = AppInitializer._internal();
   bool _isInitialized = false;
@@ -111,10 +117,13 @@ Future<void> main() async {
         return true;
       };
 
+      // Attach the shared provider before any handler can trigger a connect,
+      // so gated connect paths await the persisted environment flag.
+      txClientViewModel.attachProfileProvider(profileProvider);
+
       if (!AppInitializer()._isInitialized) {
         await AppInitializer().initialize();
       }
-
       FirebaseMessaging.onBackgroundMessage(
         _firebaseMessagingBackgroundHandler,
       );
@@ -261,7 +270,7 @@ class _MyAppState extends State<MyApp> {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (context) => txClientViewModel),
-        ChangeNotifierProvider(create: (context) => ProfileProvider()),
+        ChangeNotifierProvider.value(value: profileProvider),
       ],
       child: MaterialApp(
         title: 'Telnyx WebRTC',

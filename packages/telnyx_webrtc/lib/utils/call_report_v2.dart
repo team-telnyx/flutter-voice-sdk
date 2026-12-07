@@ -1,0 +1,950 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:telnyx_kmp/telnyx_kmp.dart';
+import 'package:telnyx_webrtc/config.dart';
+import 'package:telnyx_webrtc/model/call_state.dart';
+import 'package:telnyx_webrtc/model/call_termination_reason.dart';
+import 'package:telnyx_webrtc/model/errors/telnyx_error.dart';
+import 'package:telnyx_webrtc/model/telnyx_warning.dart';
+import 'package:uuid/uuid.dart';
+export 'package:telnyx_kmp/telnyx_kmp.dart'
+    show
+        V2LoginType,
+        TelnyxV2Fact,
+        TelnyxV2PushContext,
+        TelnyxV2PushVocabulary,
+        TelnyxV2NotificationInstrumentation;
+
+/// Adoption requires the complete immutable native configuration, including the explicit SDK ID.
+final class CallReportV2Options {
+  static const String defaultEnvironment = 'production';
+  const CallReportV2Options({
+    this.enabled = true,
+    this.captureOnly = false,
+    this.consoleMirroring = true,
+    this.environment = defaultEnvironment,
+    this.nativeClientKey,
+    this.sdkInstanceId,
+    this.osVersion = '',
+    this.initialLoginType = V2LoginType.sipCredentials,
+  });
+  final V2LoginType initialLoginType;
+  final bool enabled, captureOnly, consoleMirroring;
+  final String environment, osVersion;
+  final String? nativeClientKey, sdkInstanceId;
+
+  /// Signaling host the reporting environment is derived from while
+  /// [environment] keeps its default: a DEV signaling host reports
+  /// `development`, everything else `production`.
+  String resolvedEnvironment(String? signalingHost) {
+    if (environment != defaultEnvironment) return environment;
+    return CallReportV2Owner.environmentForSignalingHost(signalingHost);
+  }
+}
+
+/// How often a failed (non-critical) reporting operation is retried before it
+/// is given up, and how long the drain waits between attempts.
+const int _operationRetryLimit = 8;
+const Duration _operationRetryDelay = Duration(seconds: 2);
+
+final class _Operation {
+  _Operation(this.run, this.rejected, this.critical);
+  final Future<void> Function(TelnyxV2Client) run;
+  final void Function()? rejected;
+  final bool critical;
+  int attempts = 0;
+}
+
+/// Immutable per-Call bridge lease. This only rejects stale host callbacks; KMP owns reporting state.
+final class CallReportV2Call {
+  CallReportV2Call._(this.owner, this.callId, this.outbound);
+  final CallReportV2Owner owner;
+  final String callId;
+
+  /// Direction recorded when the native call lease was opened; `call_ended`
+  /// classification for unanswered endpoints (rejected/cancelled) depends on it.
+  final bool outbound;
+  final Completer<String?> _handle = Completer<String?>();
+  bool _valid = true, _ending = false, _ended = false;
+  int _peer = 0;
+  bool get valid => _valid && !_ended && owner.enabled;
+  bool get acceptingState => valid && !_ending;
+  void _reject() {
+    _valid = false;
+    if (!_handle.isCompleted) _handle.complete(null);
+  }
+
+  int peerCreated() {
+    final epoch = ++_peer;
+    if (valid && !_ending)
+      _fact((handle) => TelnyxV2Fact.peerCreated(handle), critical: true);
+    return epoch;
+  }
+
+  void iceConnectionState(int peer, String state) {
+    if (acceptingState && peer == _peer)
+      _fact((handle) => TelnyxV2Fact.iceConnectionState(handle, state));
+  }
+
+  /// One gathered (local) or received (remote) ICE candidate. The SDP line is
+  /// parsed by the shared bridge; local-only `signaled`, `url` and
+  /// `ice_gathering_state` are reported.
+  void iceCandidate(
+    int peer, {
+    required String candidateLine,
+    required String side,
+    bool? signaled,
+    double? sinceGatheringStartedMs,
+    String? sdpMid,
+    int? sdpMLineIndex,
+    String? iceGatheringState,
+  }) {
+    if (!valid || peer != _peer) return;
+    _fact(
+      (handle) => TelnyxV2Fact.iceCandidate(
+        handle,
+        candidateLine: candidateLine,
+        side: side,
+        signaled: signaled,
+        sinceGatheringStartedMs: sinceGatheringStartedMs,
+        sdpMid: sdpMid,
+        sdpMLineIndex: sdpMLineIndex,
+        iceGatheringState: iceGatheringState,
+      ),
+    );
+  }
+
+  /// One media snapshot for the call. Obeying the protobuf rule 2, the first
+  /// snapshot must include `sending` and later snapshots carry only the
+  /// groups that changed, never an empty `changed` list.
+  void mediaSnapshot(int peer, Map<String, Object?> payload) {
+    if (!valid || peer != _peer) return;
+    _fact((handle) => TelnyxV2Fact.mediaSnapshot(handle, payload));
+  }
+
+  void timing(String field, int elapsedMs, {bool complete = false}) {
+    if (acceptingState && elapsedMs >= 0)
+      _fact(
+        (handle) => TelnyxV2Fact.callTiming(
+          handle,
+          field,
+          elapsedMs.toDouble(),
+          complete: complete,
+        ),
+      );
+  }
+
+  void state(CallState state) {
+    if (valid && !_ending)
+      _fact(
+        (handle) =>
+            TelnyxV2Fact.callState(handle, CallReportV2Owner.mapState(state)),
+      );
+  }
+
+  bool beginEnd() {
+    if (!valid || _ending) return false;
+    _ending = true;
+    return true;
+  }
+
+  void stats(
+    int peer,
+    Map<String, double> numbers,
+    double intervalMs,
+    String? candidatePairId,
+  ) {
+    if (!valid || peer != _peer) return;
+    _fact(
+      (handle) => TelnyxV2Fact.stats(
+        handle,
+        numbers,
+        intervalMs,
+        candidatePairId: candidatePairId,
+      ),
+    );
+  }
+
+  void ended({
+    required String reason,
+    required CallState lastState,
+    required bool answered,
+    required double durationMs,
+    CallTerminationReason? termination,
+    String? initiator,
+    String? timestamp,
+  }) {
+    if (!valid) return;
+    _ended = true;
+    final eventTimestamp =
+        timestamp ?? DateTime.now().toUtc().toIso8601String();
+    owner._enqueue((client) async {
+      final handle = await _handle.future;
+      if (!_valid || handle == null) return;
+      await client.submit([
+        TelnyxV2Fact.callEndedWithCause(
+          handle,
+          reason: CallReportV2Owner.classifyEndReason(
+            reason: reason,
+            termination: termination,
+            answered: answered,
+            outbound: outbound,
+          ).wireName,
+          lastState: CallReportV2Owner.mapState(lastState).wireName,
+          answered: answered,
+          durationMs: durationMs,
+          cause: termination?.cause,
+          causeCode: termination?.causeCode,
+          sipCode: termination?.sipCode,
+          sipReason: termination?.sipReason,
+          initiator: initiator,
+          timestamp: eventTimestamp,
+        ),
+      ]);
+      if (identical(owner._calls[callId], this)) owner._calls.remove(callId);
+    }, critical: true);
+  }
+
+  void _fact(TelnyxV2Fact Function(String) make, {bool critical = false}) {
+    // Construct timestamp at the original host callback, not after the queued native round trip.
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    owner._enqueue((client) async {
+      final handle = await _handle.future;
+      if (!_valid || handle == null) return;
+      await client.submit([make(handle).at(timestamp)]);
+    }, critical: critical);
+  }
+}
+
+/// Builds one `call_media_changed` snapshot payload per the protobuf rule 2:
+/// the first snapshot carries `sending` (no device-only initial record) and
+/// later snapshots carry only the groups that changed, never an empty
+/// `changed` list. Pure state machine; the caller owns report parsing.
+final class CallReportV2MediaTracker {
+  bool _sent = false;
+  final Map<String, Object?> _previous = {};
+
+  /// Returns the next snapshot payload, or null when nothing should be
+  /// reported yet (initial not ready, or no group changed).
+  Map<String, Object?>? next({
+    required bool? sending,
+    String? dtlsState,
+    Map<String, Object?>? codecIn,
+    Map<String, Object?>? codecOut,
+    Map<String, Object?>? localCandidate,
+    Map<String, Object?>? remoteCandidate,
+  }) {
+    final groups = <String, Object?>{};
+    if (sending != null) groups['sending'] = sending;
+    if (dtlsState != null) groups['dtls_state'] = dtlsState;
+    if (codecIn != null) groups['codec_in'] = codecIn;
+    if (codecOut != null) groups['codec_out'] = codecOut;
+    // The candidate-pair group carries data only when both sides decode.
+    if (localCandidate != null && remoteCandidate != null) {
+      groups['local_candidate'] = localCandidate;
+      groups['remote_candidate'] = remoteCandidate;
+    }
+    bool groupChanged(String key) {
+      final value = groups[key];
+      if (value == null) return false;
+      return _previous[key] != value;
+    }
+
+    if (!_sent) {
+      // Rule 2: the first snapshot must include `sending`.
+      if (sending == null) return null;
+      _sent = true;
+      _previous
+        ..clear()
+        ..addAll(groups);
+      return <String, Object?>{
+        'changed': <String>['initial'],
+        ...groups,
+      };
+    }
+    final changed = <String>[
+      if (groupChanged('codec_in') || groupChanged('codec_out')) 'codec',
+      if (groupChanged('local_candidate') ||
+          groupChanged('remote_candidate'))
+        'candidate_pair',
+      if (groupChanged('dtls_state')) 'dtls_state',
+      if (groupChanged('sending')) 'sending',
+    ];
+    if (changed.isEmpty) return null;
+    final subset = <String, Object?>{};
+    const groupKeys = <String, List<String>>{
+      'codec': ['codec_in', 'codec_out'],
+      'candidate_pair': ['local_candidate', 'remote_candidate'],
+      'dtls_state': ['dtls_state'],
+      'sending': ['sending'],
+    };
+    for (final group in changed) {
+      for (final key in groupKeys[group]!) {
+        final value = groups[key];
+        if (value != null) subset[key] = value;
+      }
+    }
+    _previous
+      ..clear()
+      ..addAll(groups);
+    if (subset.isEmpty) return null;
+    return <String, Object?>{'changed': changed, ...subset};
+  }
+
+  /// Forget the tracked snapshot state (new peer epoch).
+  void reset() {
+    _sent = false;
+    _previous.clear();
+  }
+}
+
+/// Bounded scheduling and scoped native handles only. No Dart telemetry reducer or socket.
+final class CallReportV2Owner with WidgetsBindingObserver {
+  CallReportV2Owner(
+    String sdkVersion,
+    CallReportV2Options options, {
+    String? signalingHost,
+  }) : _consoleMirroring = options.consoleMirroring,
+        _loginType = options.initialLoginType.wireName,
+        _nativeClientKey = options.nativeClientKey,
+        _sdkVersion = sdkVersion,
+        _osVersion = options.osVersion,
+        _captureOnly = options.captureOnly,
+        _environment = options.resolvedEnvironment(signalingHost),
+        sdkInstanceId = options.sdkInstanceId ?? const Uuid().v4(),
+        _enabled = options.enabled && !kIsWeb {
+    if (!_enabled) return;
+    final construction = Stopwatch()..start();
+    // A failed configuration parks this owner instead of leaving a poisoned
+    // future behind: the reporting sink is unavailable, so later facts are
+    // rejected locally and the error is consumed exactly once.
+    _client = TelnyxV2Client.configure(
+      nativeClientKey: options.nativeClientKey ?? sdkInstanceId,
+      sdkInstanceId: sdkInstanceId,
+      sdkVersion: sdkVersion,
+      osVersion: options.osVersion,
+      environment: _environment,
+      captureOnly: options.captureOnly,
+      loginType: _loginType,
+    ).then<TelnyxV2Client?>(
+      (client) => client,
+      onError: (Object error) {
+        shutdown();
+        return null;
+      },
+    );
+    try {
+      _binding = WidgetsBinding.instance;
+      _binding!.addObserver(this);
+    } catch (_) {}
+    construction.stop();
+    // The environment is resolved from the signaling host at construction,
+    // but a host application may still replace it through setEnvironment
+    // before it registers (the demo picks DEV after constructing the client).
+    // Hold sdk_created until the environment has settled so the first fact
+    // never claims the wrong environment: flush it on the first
+    // setEnvironment, or before the first credential configure, whichever
+    // comes first, exactly once.
+    _pendingSdkCreated = TelnyxV2Fact.sdkCreated(
+      construction.elapsedMicroseconds / 1000,
+    );
+  }
+  final String sdkInstanceId;
+  final bool _enabled, _consoleMirroring;
+  final String? _nativeClientKey, _sdkVersion, _osVersion;
+  final bool _captureOnly;
+  bool get enabled => _enabled && !_closed;
+
+  /// Derives the telemetry environment from a signaling host: the DEV
+  /// signaling server (`rtcdev.telnyx.com`) reports `development`, every
+  /// other host reports `production`.
+  static String environmentForSignalingHost(String? host) {
+    final address = host ?? DefaultConfig.telnyxProdHostAddress;
+    final normalized = address
+        .replaceFirst(RegExp(r'^wss?://'), '')
+        .split(':')
+        .first;
+    return normalized.contains(DefaultConfig.telnyxDevHostAddress)
+        ? 'development'
+        : 'production';
+  }
+
+  late Future<TelnyxV2Client?> _client;
+  final _pending = Queue<_Operation>();
+  final _calls = <String, CallReportV2Call>{};
+  final _pushIds = <String, String>{};
+  bool _working = false, _closed = false;
+  Future<void>? _cleanup;
+  WidgetsBinding? _binding;
+  int droppedIngress = 0, rejectedOperations = 0;
+  String _loginType, _environment;
+  TelnyxV2Fact? _pendingSdkCreated;
+
+  /// Submits the held `sdk_created` fact exactly once, onto the client the
+  /// environment settled on. Called when the environment is replaced by
+  /// [setEnvironment] or before the first credential configure, whichever
+  /// comes first.
+  Future<void> _flushSdkCreated(TelnyxV2Client client) async {
+    final created = _pendingSdkCreated;
+    if (created == null) return;
+    _pendingSdkCreated = null;
+    await client.submit([created]);
+  }
+
+  CallReportV2Call beginCall(
+    String id, {
+    required bool outbound,
+    bool trickleIce = false,
+    bool forceRelay = false,
+    required int iceServersCount,
+    required bool customIceServers,
+    String? callerNumber,
+    String? callerName,
+    String? destinationNumber,
+    List<String>? preferredCodecs,
+    List<String>? customHeaderNames,
+  }) {
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    final old = _calls[id];
+    old?._reject();
+    final call = CallReportV2Call._(this, id, outbound);
+    if (!enabled || (old == null && _calls.length >= 256)) {
+      droppedIngress++;
+      call._reject();
+      return call;
+    }
+    _calls[id] = call;
+    _enqueue(
+      (client) async {
+        if (!call._valid) return;
+        final handle = await client.beginCall(id, replace: old != null);
+        if (!call._handle.isCompleted) call._handle.complete(handle);
+        await client.submit([
+          TelnyxV2Fact.callStarted(
+            handle,
+            outbound: outbound,
+            trickleIce: trickleIce,
+            forceRelay: forceRelay,
+            isReattach: old != null,
+            iceServersCount: iceServersCount,
+            customIceServers: customIceServers,
+            callerNumber: callerNumber,
+            callerName: callerName,
+            destinationNumber: destinationNumber,
+            preferredCodecs: preferredCodecs,
+            customHeaderNames: customHeaderNames,
+          ).at(timestamp),
+        ]);
+      },
+      critical: true,
+      rejected: () {
+        call._reject();
+        if (identical(_calls[id], call)) _calls.remove(id);
+      },
+    );
+    return call;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed;
+    final fact = TelnyxV2Fact.appState(
+      foreground ? V2AppState.foreground : V2AppState.background,
+    );
+    // Visibility is an observation, not permission to park an active VoIP report socket.
+    // Native OS lifecycle owners may explicitly suspend when execution is actually unavailable.
+    _enqueue((client) => client.submit([fact]));
+  }
+
+  void _enqueue(
+    Future<void> Function(TelnyxV2Client) operation, {
+    bool critical = false,
+    void Function()? rejected,
+  }) {
+    if (!enabled) {
+      rejected?.call();
+      return;
+    }
+    if (_pending.length >= 128) {
+      droppedIngress++;
+      rejected?.call();
+      if (critical)
+        shutdown(); // Auth transitions cannot silently leave the previous credentials active.
+      return;
+    }
+    _pending.add(_Operation(operation, rejected, critical));
+    if (!_working) unawaited(_drain());
+  }
+
+  Future<void> _drain() async {
+    _working = true;
+    try {
+      while (_pending.isNotEmpty && !_closed) {
+        final operation = _pending.removeFirst();
+        try {
+          final client = await _client;
+          if (client == null) {
+            // Configure failed; the owner is parked and facts are rejected.
+            rejectedOperations++;
+            operation.rejected?.call();
+            continue;
+          }
+          await operation.run(client).timeout(const Duration(seconds: 3));
+        } catch (_) {
+          if (operation.critical) {
+            rejectedOperations++;
+            operation.rejected?.call();
+            shutdown(); // A rejected reporting fact must not park a live call's telemetry.
+          } else if (operation.attempts + 1 < _operationRetryLimit) {
+            // A transport outage (no network while the app is backgrounded,
+            // failed native socket open) must not lose observations: keep
+            // them queued and send them when the transport recovers.
+            operation.attempts++;
+            _pending.addFirst(operation);
+            await Future<void>.delayed(_operationRetryDelay);
+          } else {
+            rejectedOperations++;
+            operation.rejected?.call();
+          }
+        }
+      }
+    } finally {
+      _working = false;
+    }
+  }
+
+  void configureSip(String login, String password) {
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    _loginType = login.toLowerCase().startsWith('gencred')
+        ? 'gencred'
+        : 'sip_credentials';
+    final type = _loginType;
+    _appliedSipLogin = login;
+    _appliedSipPassword = password;
+    _appliedToken = null;
+    _appliedAnonymousTarget = null;
+    _enqueue((client) async {
+      await _flushSdkCreated(client);
+      await client.updateSignalingContext(
+        generation: null,
+        voiceSdkId: null,
+        serverSessionId: null,
+        loginType: type,
+      );
+      await client.configureSip(login, password, timestamp: timestamp);
+      await client.resumeTelemetry();
+    }, critical: true);
+  }
+
+  void configureToken(String token) {
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    _loginType = 'token';
+    _appliedToken = token;
+    _appliedSipLogin = null;
+    _appliedSipPassword = null;
+    _appliedAnonymousTarget = null;
+    _enqueue((client) async {
+      await _flushSdkCreated(client);
+      await client.updateSignalingContext(
+        generation: null,
+        voiceSdkId: null,
+        serverSessionId: null,
+        loginType: 'token',
+      );
+      await client.configureToken(token, timestamp: timestamp);
+      await client.resumeTelemetry();
+    }, critical: true);
+  }
+
+  void suspendTelemetry() {
+    _enqueue((client) => client.suspendTelemetry(), critical: true);
+  }
+
+  void configureAnonymous({
+    String targetType = 'ai_assistant',
+    String targetId = '',
+  }) {
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    _loginType = 'anonymous';
+    _appliedAnonymousTarget = targetType;
+    _appliedAnonymousTargetId = targetId;
+    _appliedToken = null;
+    _appliedSipLogin = null;
+    _appliedSipPassword = null;
+    _enqueue(
+      (client) async {
+        await _flushSdkCreated(client);
+        await client.configureAnonymous(
+          targetType,
+          targetId,
+          timestamp: timestamp,
+        );
+      },
+      critical: true,
+    );
+  }
+
+  String? _appliedSipLogin, _appliedSipPassword, _appliedToken;
+  String? _appliedAnonymousTarget, _appliedAnonymousTargetId;
+
+  /// Replaces the telemetry environment on the same reporting owner without
+  /// dropping credentials: signaling, authentication and V2 telemetry all
+  /// follow the application's DEV/PROD selection.
+  void setEnvironment(String environment) {
+    if (_environment == environment || !_enabled) return;
+    final loginType = _loginType;
+    final sipLogin = _appliedSipLogin;
+    final sipPassword = _appliedSipPassword;
+    final token = _appliedToken;
+    final anonymousTarget = _appliedAnonymousTarget;
+    final anonymousTargetId = _appliedAnonymousTargetId;
+    _enqueue((client) async {
+      _environment = environment;
+      try {
+        await client.shutdown();
+      } catch (_) {}
+      final replacement = await TelnyxV2Client.configure(
+        nativeClientKey: _nativeClientKey ?? sdkInstanceId,
+        sdkInstanceId: sdkInstanceId,
+        sdkVersion: _sdkVersion ?? '',
+        osVersion: _osVersion ?? '',
+        environment: environment,
+        captureOnly: _captureOnly,
+        loginType: loginType,
+      );
+      _client = Future.value(replacement);
+      // The environment is now settled: the held sdk_created fact leaves on
+      // the replacement client, so the first fact of the new session carries
+      // the environment the application actually selected.
+      await _flushSdkCreated(replacement);
+      if (sipLogin != null) {
+        await replacement.configureSip(
+          sipLogin,
+          sipPassword ?? '',
+          timestamp: DateTime.now().toUtc().toIso8601String(),
+        );
+        await replacement.resumeTelemetry();
+      } else if (token != null) {
+        await replacement.configureToken(
+          token,
+          timestamp: DateTime.now().toUtc().toIso8601String(),
+        );
+        await replacement.resumeTelemetry();
+      } else if (anonymousTarget != null) {
+        await replacement.configureAnonymous(
+          anonymousTarget,
+          anonymousTargetId ?? '',
+          timestamp: DateTime.now().toUtc().toIso8601String(),
+        );
+      }
+    }, critical: true);
+  }
+
+  /// Stable correlation identity for one push delivery. Observations made for
+  /// the same delivery (receipt, processing, attach, actions) carry the same
+  /// `telnyx_telemetry_push_id`; a delivery without an observed call or
+  /// signaling identity cannot be correlated and gets none.
+  String? pushIdFor({String? voiceSdkId, String? callId}) {
+    final key = _pushIdKey(voiceSdkId, callId);
+    if (key == null) return null;
+    final callKey = callId?.trim().isNotEmpty == true ? 'c:$callId' : null;
+    // One delivery keeps one push id whichever key a report resolves it by:
+    // an id already known for the call (adopted from a background receipt
+    // that had no voice sdk id, say) wins over minting a new one.
+    final existing = _pushIds[key] ?? (callKey == null ? null : _pushIds[callKey]);
+    final id = existing ?? const Uuid().v4();
+    while (_pushIds.length >= 32) {
+      _pushIds.remove(_pushIds.keys.first);
+    }
+    _pushIds[key] = id;
+    if (callKey != null) _pushIds.putIfAbsent(callKey, () => id);
+    return id;
+  }
+
+  /// Adopts a push id minted outside this owner (for example by the FCM
+  /// background isolate) so the delivery processed here carries the same
+  /// `telnyx_telemetry_push_id` as the background receipt. An id already
+  /// tracked for the key is never replaced.
+  void adoptPushId({
+    required String pushId,
+    String? voiceSdkId,
+    String? callId,
+  }) {
+    final key = _pushIdKey(voiceSdkId, callId);
+    if (key == null || _pushIds.containsKey(key)) return;
+    while (_pushIds.length >= 32) {
+      _pushIds.remove(_pushIds.keys.first);
+    }
+    _pushIds[key] = pushId;
+    if (callId?.trim().isNotEmpty == true) {
+      _pushIds.putIfAbsent('c:$callId', () => pushId);
+    }
+  }
+
+  static String? _pushIdKey(String? voiceSdkId, String? callId) {
+    return voiceSdkId?.trim().isNotEmpty == true
+        ? 'v:$voiceSdkId'
+        : callId?.trim().isNotEmpty == true
+            ? 'c:$callId'
+            : null;
+  }
+
+  void forgetPushId({String? voiceSdkId, String? callId}) {
+    if (voiceSdkId != null) _pushIds.remove('v:$voiceSdkId');
+    if (callId != null) _pushIds.remove('c:$callId');
+  }
+
+  /// Submits one typed native-push observation. When [call] is known the
+  /// observation is attributed to that call's own lease; otherwise it stays
+  /// SDK-wide and the native owner fans it out exactly like Android/iOS. A
+  /// rejected push observation never parks the reporting owner.
+  void pushObservation(TelnyxV2Fact fact, {CallReportV2Call? call}) {
+    final attributed = call;
+    _enqueue((client) async {
+      if (attributed != null) {
+        final handle = await attributed._handle.future;
+        if (!attributed._valid || handle == null) return;
+        await client.submit([fact.atCallHandle(handle)]);
+        return;
+      }
+      await client.submit([fact]);
+    });
+  }
+
+  void _submit(TelnyxV2Fact fact) =>
+      _enqueue((client) => client.submit([fact]));
+
+  void consoleLog(String level, String message) {
+    // Existing global utilities without an owning client are deliberately not broadcast.
+    // Native shared sanitizer runs before either capture or telemetry delivery.
+    if (_consoleMirroring && utf8.encode(message).length <= 16 * 1024)
+      _submit(TelnyxV2Fact.consoleLog(level, message));
+  }
+
+  /// Forwards one structured SDK warning to the V2 `call_warning` family
+  /// like JS `CallTelemetry.onWarning`. The observation is attributed to the
+  /// call's own lease when [callId] is live; warnings without a call are
+  /// SDK-only and never fabricate attribution. Metric, value and threshold
+  /// travel when the detector measured them.
+  void callWarning(
+    TelnyxWarning warning, {
+    String? callId,
+  }) {
+    if (callId == null || callId.isEmpty) return;
+    final context = warning.context;
+    final metric = context?['metric'];
+    final value = (context?['value'] as num?)?.toDouble();
+    final threshold = (context?['threshold'] as num?)?.toDouble();
+    final fact = TelnyxV2Fact.callWarning(
+      '',
+      code: warning.code,
+      name: warning.name,
+      metric: metric is String && metric.isNotEmpty ? metric : null,
+      value: value,
+      threshold: threshold,
+      message: warning.message.isNotEmpty ? warning.message : null,
+    );
+    _enqueue((client) async {
+      final call = _calls[callId];
+      if (call == null || !call.valid) return;
+      final handle = await call._handle.future;
+      if (handle == null || !call.valid) return;
+      await client.submit([fact.atCallHandle(handle)]);
+    });
+  }
+
+  /// Forwards one structured SDK error to the V2 `error` family with the
+  /// SDK's coded vocabulary. The observation is attributed to the call's
+  /// own lease when [callId] is live.
+  void callError(
+    TelnyxError error, {
+    String? callId,
+  }) {
+    if (callId == null || callId.isEmpty) return;
+    final fact = TelnyxV2Fact.error(
+      '',
+      name: error.name,
+      message: error.message,
+      code: error.code.toString(),
+      isFatal: error.fatal,
+    );
+    _enqueue((client) async {
+      final call = _calls[callId];
+      if (call == null || !call.valid) return;
+      final handle = await call._handle.future;
+      if (handle == null || !call.valid) return;
+      await client.submit([fact.atCallHandle(handle)]);
+    });
+  }
+
+  void socketStarting(String url) => _submit(TelnyxV2Fact.socketStarting(url));
+  void socketOpened(String url) => _submit(TelnyxV2Fact.socketOpened(url));
+  void socketClosed({
+    int? code,
+    String? reason,
+    bool failed = false,
+    bool byClient = false,
+  }) =>
+      _submit(
+        TelnyxV2Fact.socketClosed(
+          code: code,
+          reason: reason,
+          failed: failed,
+          byClient: byClient,
+        ),
+      );
+  void signalingFrame(Object? frame, {required bool outbound}) {
+    if (frame is! String) return;
+    // KMP's conservative batch bound allows six escaped bytes per input UTF-8 byte.
+    if (utf8.encode(frame).length > 40 * 1024) {
+      droppedIngress++;
+      return;
+    }
+    try {
+      // Structural admission only: KMP retains semantic validation and sanitization.
+      if (jsonDecode(frame) is Map<String, dynamic>) {
+        _submit(TelnyxV2Fact.signalingFrame(frame, outbound: outbound));
+      }
+    } catch (_) {
+      /* Non-object/malformed frames must not poison the reporting owner. */
+    }
+  }
+
+  void clientReady() => _submit(TelnyxV2Fact.clientReady());
+  void gateway(String state) => _submit(TelnyxV2Fact.gateway(state));
+
+  void signalingContext(
+    int generation,
+    String? voiceSdkId,
+    String? serverSessionId,
+  ) {
+    final type = _loginType;
+    _enqueue(
+      (client) => client.updateSignalingContext(
+        generation: generation,
+        voiceSdkId: voiceSdkId,
+        serverSessionId: serverSessionId,
+        loginType: type,
+      ),
+    );
+  }
+
+  static V2CallState mapState(CallState state) => switch (state) {
+        CallState.newCall => V2CallState.newCall,
+        CallState.connecting => V2CallState.requesting,
+        CallState.ringing => V2CallState.ringing,
+        CallState.active => V2CallState.active,
+        CallState.held => V2CallState.held,
+        CallState.reconnecting ||
+        CallState.renegotiation =>
+          V2CallState.recovering,
+        CallState.done ||
+        CallState.dropped ||
+        CallState.error =>
+          V2CallState.hangup,
+      };
+
+  /// Classifies `call_ended`'s `end_reason` the way the JS SDK's
+  /// `mapEndReason` does. The KMP 0.2.4 bridge fact carries only `reason`
+  /// (no `cause`/`cause_code`/`sip_code`/`sip_reason`), so the classification
+  /// must happen here, at the only site that sees the hangup cause.
+  static V2CallEndReason classifyEndReason({
+    required String reason,
+    required CallTerminationReason? termination,
+    required bool answered,
+    required bool outbound,
+  }) =>
+      switch (reason) {
+        'network_lost' => V2CallEndReason.networkLost,
+        'failed' => V2CallEndReason.failed,
+        'local_hangup' when !answered =>
+          outbound ? V2CallEndReason.cancelled : V2CallEndReason.rejected,
+        'local_hangup' => V2CallEndReason.localHangup,
+        _ => _classifyRemote(termination),
+      };
+
+  /// Remote classifications mirror JS: `busy` for USER_BUSY/486/600,
+  /// `no_answer` for the Q.850 no-answer causes and 480/408, `rejected` for
+  /// CALL_REJECTED/603, and `remote_hangup` as the remaining fallback.
+  static const List<String> _noAnswerCauseNames = [
+    'NO_ANSWER',
+    'NO_USER_RESPONSE',
+    'USER_ALERTING_NO_ANSWER',
+  ];
+
+  static V2CallEndReason _classifyRemote(CallTerminationReason? termination) {
+    final cause = termination?.cause;
+    final causeCode = termination?.causeCode;
+    final sipCode = termination?.sipCode;
+    if (cause == 'USER_BUSY' ||
+        causeCode == 17 ||
+        sipCode == 486 ||
+        sipCode == 600) {
+      return V2CallEndReason.busy;
+    }
+    if (_noAnswerCauseNames.contains(cause) ||
+        causeCode == 18 ||
+        causeCode == 19 ||
+        sipCode == 480 ||
+        sipCode == 408) {
+      return V2CallEndReason.noAnswer;
+    }
+    if (cause == 'CALL_REJECTED' || causeCode == 21 || sipCode == 603) {
+      return V2CallEndReason.rejected;
+    }
+    return V2CallEndReason.remoteHangup;
+  }
+
+  Future<List<String>> capturedFrames() async {
+    if (!_enabled) return const [];
+    while (_working) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    if (_closed) {
+      await _cleanup;
+      return const [];
+    }
+    final client = await _client;
+    if (client == null) return const [];
+    return client.capturedFrames();
+  }
+
+  void shutdown() {
+    if (_closed) return;
+    _closed = true;
+    _binding?.removeObserver(this);
+    _binding = null;
+    for (final operation in _pending) {
+      operation.rejected?.call();
+    }
+    _pending.clear();
+    for (final call in _calls.values) {
+      call._reject();
+    }
+    _calls.clear();
+    if (_enabled)
+      _cleanup = () async {
+        try {
+          final client = await _client;
+          await client?.shutdown();
+        } catch (_) {}
+      }();
+  }
+
+  /// Shuts the owner down only after giving the reporting queue a bounded
+  /// window to drain, so short-lived clients (for example a push-decline
+  /// temp client in a background isolate) can flush queued observations to
+  /// the telemetry transport instead of having them rejected by an immediate
+  /// [shutdown].
+  Future<void> flushShutdown({Duration maxWait = const Duration(seconds: 3)}) async {
+    final deadline = DateTime.now().add(maxWait);
+    while (DateTime.now().isBefore(deadline)) {
+      if (!_working && _pending.isEmpty) break;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    shutdown();
+  }
+}

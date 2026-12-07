@@ -46,6 +46,11 @@ typedef GetUserMediaFn = Future<MediaStream> Function(
 
 /// Represents a peer in the WebRTC communication.
 class Peer {
+  // Call Report V2 native bridge intentionally excludes Flutter web. Keep shared call
+  // teardown source-compatible without creating a web collector/transport.
+  Future<void> captureFinalV2Stats(String callId) async {}
+  double? get existingCallDurationMs => null;
+
   /// Optional override for `getUserMedia`, used to exercise the media-permission
   /// recovery flow (VSDK-417) deterministically in tests. When null the real
   /// `navigator.mediaDevices.getUserMedia` is used.

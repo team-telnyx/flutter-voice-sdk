@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -93,6 +95,17 @@ class Peer {
   final bool _initialMuteState;
   final List<TxIceServer> _iceServerList;
   WebRTCStatsReporter? _statsManager;
+  CallReportV2Call? _v2Binding;
+  int _v2PeerEpoch = 0;
+  Timer? _v2StatsTimer;
+  Future<void>? _v2StatsInFlight;
+  Future<void>? _v2FinalStats;
+  final Stopwatch _v2SampleClock = Stopwatch();
+  String? _v2IceGatheringStateName;
+  DateTime? _v2IceGatheringStartedAt;
+  String? _v2LastRemoteCandidateLine;
+  String? _v2CallId;
+  final CallReportV2MediaTracker _v2MediaTracker = CallReportV2MediaTracker();
   CallReportCollector? _callReportCollector;
 
   /// Whether the latest call diagnostics justify relay-only recovery.
@@ -185,7 +198,7 @@ class Peer {
     final servers = _iceServerList.isNotEmpty
         ? _iceServerList
         : DefaultConfig.defaultProdIceServers;
-    GlobalLogger().i(
+    GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
       'Peer :: Using ICE servers (${servers.length}): ${servers.map((s) => s.urls.first).join(', ')}',
     );
     return {
@@ -200,7 +213,7 @@ class Peer {
     if (_forceRelayCandidate) {
       // When forceRelayCandidate is enabled, only use TURN relay candidates
       config['iceTransportPolicy'] = 'relay';
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: Force relay candidate enabled - using TURN relay only',
       );
     }
@@ -228,11 +241,11 @@ class Peer {
         final bool enabled = audioTracks[0].enabled;
         audioTracks[0].enabled = !enabled;
       } else {
-        GlobalLogger()
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
             .w('Peer :: No audio tracks available :: Unable to Mute / Unmute');
       }
     } else {
-      GlobalLogger().d('Peer :: No local stream :: Unable to Mute / Unmute');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Peer :: No local stream :: Unable to Mute / Unmute');
     }
   }
 
@@ -244,13 +257,13 @@ class Peer {
       final audioTracks = _localStream!.getAudioTracks();
       if (audioTracks.isNotEmpty) {
         audioTracks[0].enabled = !muted;
-        GlobalLogger().d('Peer :: Microphone mute state set to: $muted');
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Peer :: Microphone mute state set to: $muted');
       } else {
-        GlobalLogger()
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
             .w('Peer :: No audio tracks available :: Unable to set mute state');
       }
     } else {
-      GlobalLogger().d('Peer :: No local stream :: Unable to set mute state');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Peer :: No local stream :: Unable to set mute state');
     }
   }
 
@@ -275,12 +288,12 @@ class Peer {
       if (audioTracks.isNotEmpty) {
         audioTracks[0].enableSpeakerphone(enable);
       } else {
-        GlobalLogger().w(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).w(
           'Peer :: No audio tracks available :: Unable to toggle speaker mode',
         );
       }
     } else {
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: No local stream :: Unable to toggle speaker mode',
       );
     }
@@ -354,7 +367,7 @@ class Peer {
       if (preferredCodecs != null &&
           preferredCodecs.isNotEmpty &&
           !Platform.isAndroid) {
-        GlobalLogger().d(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
           'Peer :: Applying codec preferences via setCodecPreferences (iOS/Web)',
         );
         await applyAudioCodecPreferences(
@@ -385,7 +398,7 @@ class Peer {
         if (preferredCodecs != null &&
             preferredCodecs.isNotEmpty &&
             Platform.isAndroid) {
-          GlobalLogger().d(
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
             'Peer :: Filtering SDP codecs for Android (setCodecPreferences not supported)',
           );
           final audioCodecs =
@@ -446,7 +459,7 @@ class Peer {
         );
 
         final String jsonInviteMessage = jsonEncode(inviteMessage);
-        GlobalLogger().i(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
           'Peer :: Sending INVITE with trickle ICE enabled (no candidate gathering)',
         );
         _send(jsonInviteMessage);
@@ -481,7 +494,7 @@ class Peer {
         if (session.remoteCandidates.isNotEmpty) {
           for (var candidate in session.remoteCandidates) {
             if (candidate.candidate != null) {
-              GlobalLogger().i('adding $candidate');
+              GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('adding $candidate');
               await session.peerConnection?.addCandidate(candidate);
             }
           }
@@ -545,7 +558,7 @@ class Peer {
         });
       }
     } catch (e) {
-      GlobalLogger().e('Peer :: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: $e');
       // Structured SDP offer/local-description failure (VSDK-415).
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpCreateOfferFailed,
@@ -569,7 +582,7 @@ class Peer {
             RTCSessionDescription(sdp, 'answer'),
           );
     } catch (e) {
-      GlobalLogger().e('Peer :: setRemoteDescription failed: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: setRemoteDescription failed: $e');
       // Structured SDP remote-description failure (VSDK-415).
       String? failedCallId;
       for (final call in _txClient.calls.values) {
@@ -610,17 +623,17 @@ class Peer {
     // Process any queued candidates after setting remote SDP
     final session = _sessions[_selfId];
     if (session != null && session.remoteCandidates.isNotEmpty) {
-      GlobalLogger()
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Processing queued remote candidates after remote SDP');
       for (var candidate in session.remoteCandidates) {
         if (candidate.candidate != null) {
-          GlobalLogger()
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
               .i('Peer :: Adding queued candidate: ${candidate.candidate}');
           await session.peerConnection?.addCandidate(candidate);
         }
       }
       session.remoteCandidates.clear();
-      GlobalLogger().i('Peer :: Cleared queued candidates after processing');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Cleared queued candidates after processing');
     }
   }
 
@@ -672,7 +685,7 @@ class Peer {
         RTCSessionDescription(invite.sdp, 'offer'),
       );
     } catch (e) {
-      GlobalLogger().e(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e(
         'Peer :: setRemoteDescription failed in accept(): $e',
       );
       _txClient.emitStructuredErrorCode(
@@ -692,18 +705,18 @@ class Peer {
 
     // Process any queued candidates after setting remote SDP
     if (session.remoteCandidates.isNotEmpty) {
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: Processing queued remote candidates after setting remote SDP in accept',
       );
       for (var candidate in session.remoteCandidates) {
         if (candidate.candidate != null) {
-          GlobalLogger()
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
               .i('Peer :: Adding queued candidate: ${candidate.candidate}');
           await session.peerConnection?.addCandidate(candidate);
         }
       }
       session.remoteCandidates.clear();
-      GlobalLogger()
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Cleared queued candidates after processing in accept');
     }
 
@@ -738,7 +751,7 @@ class Peer {
     try {
       session.peerConnection?.onIceCandidate = (candidate) async {
         if (session.peerConnection != null) {
-          GlobalLogger().i(
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
             'Peer :: onIceCandidate in _createAnswer received: ${candidate.candidate}',
           );
           if (candidate.candidate != null) {
@@ -782,13 +795,13 @@ class Peer {
                       candidateString.contains('turn.telnyx.com');
 
               if (isValidCandidate) {
-                GlobalLogger()
+                GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
                     .i('Peer :: Valid ICE candidate: $candidateString');
                 // Only add valid candidates and reset timer
                 await session.peerConnection?.addCandidate(candidate);
                 _lastCandidateTime = DateTime.now();
               } else {
-                GlobalLogger().i(
+                GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
                   'Peer :: Ignoring non-STUN/TURN candidate: $candidateString',
                 );
               }
@@ -868,7 +881,7 @@ class Peer {
         );
 
         final String jsonAnswerMessage = jsonEncode(answerMessage);
-        GlobalLogger()
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
             .i('Peer :: Sending ANSWER with trickle ICE enabled (immediate)');
         _send(jsonAnswerMessage);
         CallTimingBenchmark.mark('answer_sent');
@@ -950,7 +963,7 @@ class Peer {
         });
       }
     } catch (e) {
-      GlobalLogger().e('Peer :: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: $e');
       // Structured SDP answer/local-description failure (VSDK-415).
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpCreateAnswerFailed,
@@ -964,10 +977,10 @@ class Peer {
   void closeSession() {
     final sess = _sessions[_selfId];
     if (sess != null) {
-      GlobalLogger().i('Session end success');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Session end success');
       unawaited(_closeSession(sess));
     } else {
-      GlobalLogger().d('Session end failed');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Session end failed');
     }
   }
 
@@ -1092,6 +1105,8 @@ class Peer {
     String? destinationNumber,
     String? callerNumber,
   }) async {
+    _v2Binding ??= _txClient.calls[callId]?.callReportV2Binding;
+    _v2PeerEpoch = _v2Binding?.peerCreated() ?? 0;
     final newSession = session ?? Session(sid: sessionId, pid: peerId);
     currentSession = newSession;
 
@@ -1132,7 +1147,7 @@ class Peer {
         final audioTracks = _localStream!.getAudioTracks();
         if (audioTracks.isNotEmpty) {
           audioTracks[0].enabled = false;
-          GlobalLogger()
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
               .d('Peer :: Applied initial mute state on stream creation');
         }
       }
@@ -1190,7 +1205,7 @@ class Peer {
     }
 
     peerConnection?.onIceCandidate = (candidate) async {
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: onIceCandidate in _createSession received: ${candidate.candidate}',
       );
       if (candidate.candidate != null) {
@@ -1201,10 +1216,11 @@ class Peer {
           sdpMLineIndex: candidate.sdpMLineIndex,
           isLocal: true,
         );
+        _reportV2LocalCandidate(candidate);
 
         if (_useTrickleIce) {
           // With trickle ICE, send ALL candidates immediately (host, srflx, relay)
-          GlobalLogger().i(
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
             'Peer :: Sending trickle ICE candidate: ${candidate.candidate}',
           );
           CallTimingBenchmark.markFirstCandidate();
@@ -1243,17 +1259,17 @@ class Peer {
                   candidateString.contains('turn.telnyx.com');
 
           if (isValidCandidate) {
-            GlobalLogger().i('Peer :: Valid ICE candidate: $candidateString');
+            GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Valid ICE candidate: $candidateString');
             // Add valid candidates for traditional ICE gathering
             await peerConnection?.addCandidate(candidate);
           } else {
-            GlobalLogger().i(
+            GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
               'Peer :: Ignoring non-STUN/TURN candidate: $candidateString',
             );
           }
         }
       } else {
-        GlobalLogger().i('Peer :: onIceCandidate: complete!');
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: onIceCandidate: complete!');
         if (_useTrickleIce) {
           // Send end of candidates signal when gathering completes naturally
           _sendEndOfCandidatesAndCleanup(callId);
@@ -1261,8 +1277,11 @@ class Peer {
       }
     };
 
+    final reportingEpoch = _v2PeerEpoch;
+    final reportingBinding = _v2Binding;
     peerConnection?.onIceConnectionState = (state) {
-      GlobalLogger().i('Peer :: ICE Connection State change :: $state');
+      reportingBinding?.iceConnectionState(reportingEpoch, state.name.replaceFirst("RTCIceConnectionState", "").toLowerCase());
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: ICE Connection State change :: $state');
       // Benchmark all ICE connection state transitions
       CallTimingBenchmark.mark('ice_state_${state.name}');
 
@@ -1309,14 +1328,14 @@ class Peer {
                 final bool shouldEnableSpeaker =
                     currentCall?.speakerPhone ?? false;
                 currentCall?.enableSpeakerPhone(shouldEnableSpeaker);
-                GlobalLogger().i(
+                GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
                   'Peer :: Restored speakerphone state for Android reconnection: $shouldEnableSpeaker',
                 );
               } else {
                 // This is initial connection - always disable to fix Android bug
                 // where speakerphone is enabled by default
                 currentCall?.enableSpeakerPhone(false);
-                GlobalLogger().i(
+                GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
                   'Peer :: Automatically disabled speaker phone for Android call (initial connection)',
                 );
               }
@@ -1327,7 +1346,7 @@ class Peer {
             if (shouldEnableSpeaker) {
               Future.delayed(const Duration(milliseconds: 100), () {
                 currentCall?.enableSpeakerPhone(true);
-                GlobalLogger().i(
+                GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
                   'Peer :: Restored speakerphone state: enabled',
                 );
               });
@@ -1362,7 +1381,7 @@ class Peer {
     };
 
     peerConnection?.onConnectionState = (state) {
-      GlobalLogger().i('Peer :: Peer Connection State change :: $state');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Peer Connection State change :: $state');
       CallTimingBenchmark.mark('peer_state_${state.name}');
       _txClient.calls[callId]?.recoveryMonitor
           ?.onPeerConnectionStateChanged(state);
@@ -1385,7 +1404,7 @@ class Peer {
 
         final timingsLogs =
             _txClient.latencyTracker.completeCallTracking(callId);
-        GlobalLogger().i(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
           'Peer :: CallTimings generated ${timingsLogs.length} entries for call $callId',
         );
         for (final entry in timingsLogs) {
@@ -1402,7 +1421,7 @@ class Peer {
     };
 
     peerConnection?.onSignalingState = (state) {
-      GlobalLogger().i('Peer :: Signaling State change :: $state');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Signaling State change :: $state');
       // Log to call report
       _callReportLogCollector?.logSignalingStateChanged(
         callId: callId,
@@ -1411,7 +1430,14 @@ class Peer {
     };
 
     peerConnection?.onIceGatheringState = (state) {
-      GlobalLogger().i('Peer :: ICE Gathering State change :: $state');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: ICE Gathering State change :: $state');
+      final gatheringName = state.name.replaceFirst('RTCIceGatheringState', '').toLowerCase();
+      if (gatheringName == 'gathering') {
+        _v2IceGatheringStateName = gatheringName;
+        _v2IceGatheringStartedAt ??= DateTime.now().toUtc();
+      } else {
+        _v2IceGatheringStateName = gatheringName;
+      }
       // Latency milestones for ICE gathering
       switch (state) {
         case RTCIceGatheringState.RTCIceGatheringStateGathering:
@@ -1541,7 +1567,7 @@ class Peer {
     String? callerNumber,
   }) async {
     if (peerConnection == null) {
-      GlobalLogger().d('Peer connection null');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Peer connection null');
       // Peer was closed before stats could start — surface as structured
       // peer-closed-during-init error (44005).
       _txClient.emitStructuredErrorCode(
@@ -1549,6 +1575,30 @@ class Peer {
         callId: callId,
       );
       return false;
+    }
+
+    if (_txClient.callReportV2Owner.enabled) {
+      _v2CallId = callId;
+      _v2Binding ??= _txClient.calls[callId]?.callReportV2Binding;
+      if (_v2PeerEpoch == 0) _v2PeerEpoch = _v2Binding?.peerCreated() ?? 0;
+      _v2FinalStats = null;
+      _v2LastRemoteCandidateLine = null;
+      _v2IceGatheringStateName = null;
+      _v2IceGatheringStartedAt = null;
+      _v2MediaTracker.reset();
+      _v2StatsTimer?.cancel();
+      _v2SampleClock..reset()..start();
+      // Rule 2: the call's first media snapshot must carry `sending`.
+      _emitV2MediaSnapshot(
+        transport: null,
+        inReport: null,
+        outReport: null,
+        pair: null,
+        reports: const [],
+      );
+      _v2StatsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (_v2StatsInFlight == null) unawaited(_collectV2Stats(callId));
+      });
     }
 
     // Create log collector
@@ -1587,7 +1637,7 @@ class Peer {
       logCollector: _callReportLogCollector,
     );
     _callReportCollector?.start(peerConnection!);
-    GlobalLogger().d('Peer :: CallReportCollector started for $callId');
+    GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Peer :: CallReportCollector started for $callId');
 
     final callReportId = _txClient.callReportId;
     final host = _txClient.socketHost;
@@ -1640,7 +1690,7 @@ class Peer {
 
     // Only start WebRTC stats reporter if debug mode is enabled
     if (_debug == false) {
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: Stats manager will not start. Debug mode not enabled on config',
       );
       return true; // Return true because call report collector started
@@ -1664,6 +1714,13 @@ class Peer {
   ///
   /// [callId] The ID of the call to stop stats for.
   Future<void> stopStats(String callId) async {
+    _v2StatsTimer?.cancel();
+    _v2StatsTimer = null;
+    // Snapshot before the existing closeSession path disposes the native peer. Local
+    // observation failure/deadline cannot prevent V1 cleanup or delay calls indefinitely.
+    if (_txClient.callReportV2Owner.enabled) {
+      await captureFinalV2Stats(callId);
+    }
     // Detach the quality-warning bridge first so a late-arriving interval
     // cannot fire no-RTP evidence after the call is already shutting down.
     _callReportCollector?.onStatsInterval = null;
@@ -1671,14 +1728,313 @@ class Peer {
 
     // Stop call report collector (always) - await to capture final stats
     await _callReportCollector?.stop();
-    GlobalLogger().i('Peer :: CallReportCollector stopped for $callId');
+    GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: CallReportCollector stopped for $callId');
 
     // Stop WebRTC stats reporter if it was started
     if (_debug) {
       _statsManager?.stopStatsReporting();
-      GlobalLogger().i('Peer :: Stats Manager stopped for $callId');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Stats Manager stopped for $callId');
     }
   }
+
+  Future<void> _collectV2Stats(String callId) {
+    final pending = _v2StatsInFlight;
+    if (pending != null) return pending;
+    final epoch = _v2PeerEpoch;
+    final binding = _v2Binding;
+    final operation = () async {
+      try {
+        final connection = peerConnection;
+        if (connection == null) return;
+        final reports = await connection.getStats().timeout(const Duration(seconds: 1));
+        if (!identical(connection, peerConnection) || epoch != _v2PeerEpoch) return;
+        StatsReport? first(String type, {bool audio = false}) {
+          for (final report in reports) {
+            if (report.type != type) continue;
+            if (audio && (report.values['kind'] ?? report.values['mediaType']) != 'audio') continue;
+            return report;
+          }
+          return null;
+        }
+        final transport = first('transport');
+        final selectedId = transport?.values['selectedCandidatePairId'] as String?;
+        StatsReport? pair;
+        for (final report in reports) {
+          if (report.type == 'candidate-pair' && (report.id == selectedId || (selectedId == null && report.values['selected'] == true))) { pair = report; break; }
+        }
+        // The media-playout and media-source rows carry no `kind`, so they are
+        // never gated on mediaType — the shared reducer derives
+        // jitter_buffer_ms, in/out level, played_samples and synthesized_ms
+        // from them like the JS ROWS table.
+        final sources = <String, StatsReport?>{'in': first('inbound-rtp', audio: true), 'out': first('outbound-rtp', audio: true),
+          'rin': first('remote-inbound-rtp', audio: true), 'rout': first('remote-outbound-rtp', audio: true),
+          'src': first('media-source'), 'play': first('media-playout'),
+          'pair': pair, 'tr': transport};
+        final numbers = <String, double>{};
+        for (final source in sources.entries) {
+          source.value?.values.forEach((key, value) {
+            final number = value is num ? value.toDouble() : null;
+            if (number != null && number.isFinite) numbers['${source.key}.$key'] = number;
+          });
+        }
+        final intervalMs = _v2SampleClock.elapsedMilliseconds.clamp(1, 2147483647).toDouble();
+        _v2SampleClock..reset()..start();
+        binding?.stats(epoch, numbers, intervalMs, pair?.id);
+        _reportV2RemoteCandidate(pair, reports, binding);
+        _emitV2MediaSnapshot(
+          transport: transport,
+          inReport: sources['in'],
+          outReport: sources['out'],
+          pair: pair,
+          reports: reports,
+        );
+      } catch (_) { /* Best-effort observation must not affect call behavior. */ }
+    }();
+    _v2StatsInFlight = operation;
+    return operation.whenComplete(() { _v2StatsInFlight = null; });
+  }
+
+  /// One bounded final raw snapshot shared by all existing stop/disposal paths.
+  Future<void> captureFinalV2Stats(String callId) => _v2FinalStats ??= () async {
+    _v2StatsTimer?.cancel();
+    _v2StatsTimer = null;
+    final pending = _v2StatsInFlight;
+    if (pending != null) await pending;
+    await _collectV2Stats(callId);
+  }();
+
+  /// Test seam: bind the V2 reporting binding and peer epoch without running
+  /// the full stats loop setup.
+  @visibleForTesting
+  void bindV2ForTest(CallReportV2Call binding, {required int epoch}) {
+    _v2Binding = binding;
+    _v2PeerEpoch = epoch;
+    _v2CallId = _v2CallId ?? binding.callId;
+  }
+
+  /// The measured microphone state: null when unmeasurable (no local stream
+  /// or track), otherwise whether audio is currently being sent.
+  bool? get _v2SendingState {
+    final stream = _localStream;
+    if (stream == null) return null;
+    final tracks = stream.getAudioTracks();
+    if (tracks.isEmpty) return null;
+    return tracks.first.enabled;
+  }
+
+  double? get _v2SinceGatheringStartedMs {
+    final startedAt = _v2IceGatheringStartedAt;
+    if (startedAt == null) return null;
+    return DateTime.now()
+        .toUtc()
+        .difference(startedAt)
+        .inMilliseconds
+        .clamp(0, 1 << 31)
+        .toDouble();
+  }
+
+  /// Reports one gathered local candidate with its signaling state. The SDP
+  /// line is parsed by the shared bridge like JS `CallTelemetry`.
+  @visibleForTesting
+  void reportV2LocalIceCandidate(RTCIceCandidate candidate) {
+    _reportV2LocalCandidate(candidate);
+  }
+
+  void _reportV2LocalCandidate(RTCIceCandidate candidate) {
+    final binding = _v2Binding ?? _txClient.calls[_v2CallId]?.callReportV2Binding;
+    final line = candidate.candidate;
+    if (binding == null || line == null || line.isEmpty) return;
+    _v2IceGatheringStartedAt ??= DateTime.now().toUtc();
+    binding.iceCandidate(
+      _v2PeerEpoch,
+      candidateLine: line,
+      side: 'local',
+      signaled: true,
+      sinceGatheringStartedMs: _v2SinceGatheringStartedMs,
+      sdpMid: candidate.sdpMid,
+      sdpMLineIndex: candidate.sdpMLineIndex,
+      iceGatheringState: _v2IceGatheringStateName,
+    );
+  }
+
+  /// Builds an SDP candidate line from a stats candidate report when the
+  /// required members are present; null otherwise.
+  @visibleForTesting
+  String? v2CandidateSdpLine(StatsReport? report) {
+    final values = report?.values;
+    if (values == null) return null;
+    final existing = values['candidate'];
+    if (existing is String && existing.isNotEmpty) return existing;
+    final type = values['candidateType'] ?? values['candidate_type'];
+    final protocol = values['protocol'];
+    final address = values['ip'] ?? values['address'];
+    final port = values['port'];
+    if (type is! String ||
+        type.isEmpty ||
+        protocol is! String ||
+        protocol.isEmpty ||
+        address is! String ||
+        address.isEmpty ||
+        port is! num) {
+      return null;
+    }
+    final foundation = values['foundation'];
+    final priority = values['priority'];
+    return 'candidate:'
+        '${foundation is String && foundation.isNotEmpty ? foundation : '0'}'
+        ' 1 $protocol ${priority is num ? priority.round() : 0}'
+        ' $address ${port.round()} typ $type';
+  }
+
+  /// Reports the remote candidate of the selected pair once per pair change.
+  /// Remote candidates are only observable through the stats reports.
+  void _reportV2RemoteCandidate(
+    StatsReport? pair,
+    List<StatsReport> reports,
+    CallReportV2Call? binding,
+  ) {
+    final remoteId = pair?.values['remoteCandidateId'] as String?;
+    if (remoteId is! String || remoteId.isEmpty || binding == null) return;
+    StatsReport? remote;
+    for (final report in reports) {
+      if (report.type == 'remote-candidate' && report.id == remoteId) {
+        remote = report;
+        break;
+      }
+    }
+    if (remote == null) return;
+    final line = v2CandidateSdpLine(remote);
+    if (line == null || line == _v2LastRemoteCandidateLine) return;
+    _v2LastRemoteCandidateLine = line;
+    binding.iceCandidate(
+      _v2PeerEpoch,
+      candidateLine: line,
+      side: 'remote',
+      sinceGatheringStartedMs: _v2SinceGatheringStartedMs,
+      iceGatheringState: _v2IceGatheringStateName,
+    );
+  }
+
+  /// Builds the contract-shaped candidate object for the media pair group;
+  /// null when the report does not carry a decodable typed candidate.
+  @visibleForTesting
+  Map<String, Object?>? v2CandidateObjectFor(StatsReport? report) {
+    final values = report?.values;
+    if (values == null) return null;
+    final type = values['candidateType'] ?? values['candidate_type'];
+    final protocol = values['protocol'];
+    if (type is! String ||
+        type.isEmpty ||
+        protocol is! String ||
+        protocol.isEmpty) {
+      return null;
+    }
+    const candidateTypes = {'host', 'srflx', 'prflx', 'relay'};
+    const protocols = {'udp', 'tcp'};
+    if (!candidateTypes.contains(type) || !protocols.contains(protocol)) {
+      return null;
+    }
+    final networkType = values['networkType'] ?? values['network_type'];
+    return {
+      'candidate_type': type,
+      'protocol': protocol,
+      if (values['ip'] is String || values['address'] is String)
+        'address': (values['ip'] ?? values['address']) as String,
+      if (values['port'] is num) 'port': (values['port'] as num).toDouble(),
+      if (values['foundation'] is String) 'foundation': values['foundation'],
+      if (values['priority'] is num)
+        'priority': (values['priority'] as num).toDouble(),
+      if (networkType is String &&
+          const {
+            'ethernet',
+            'wifi',
+            'cellular',
+            'vpn',
+            'unknown',
+          }.contains(networkType))
+        'network_type': networkType,
+    };
+  }
+
+  /// Builds the contract-shaped codec object for the media codec group;
+  /// null when the report does not carry a complete decodable codec.
+  @visibleForTesting
+  Map<String, Object?>? v2CodecObjectFor(String? codecId, List<StatsReport> reports) {
+    if (codecId is! String || codecId.isEmpty) return null;
+    for (final report in reports) {
+      if (report.type != 'codec' || report.id != codecId) continue;
+      final mimeType = report.values['mimeType'] ?? report.values['mime_type'];
+      final clockRate = report.values['clockRate'] ?? report.values['clock_rate'];
+      final channels = report.values['channels'];
+      final payloadType = report.values['payloadType'] ?? report.values['payload_type'];
+      if (mimeType is! String ||
+          clockRate is! num ||
+          payloadType is! num ||
+          channels is! num) {
+        return null;
+      }
+      return {
+        'mime_type': mimeType,
+        'clock_rate': clockRate.toDouble(),
+        'channels': channels.toDouble(),
+        'payload_type': payloadType.toDouble(),
+        if (report.values['sdpFmtpLine'] is String)
+          'sdp_fmtp_line': report.values['sdpFmtpLine'],
+      };
+    }
+    return null;
+  }
+
+  /// One media snapshot per the rule-2 protocol, delegated to the pure
+  /// tracker so the change-detection protocol stays testable.
+  void _emitV2MediaSnapshot({
+    required StatsReport? transport,
+    required StatsReport? inReport,
+    required StatsReport? outReport,
+    required StatsReport? pair,
+    required List<StatsReport> reports,
+  }) {
+    final binding = _v2Binding;
+    if (binding == null || !binding.valid) return;
+    String? dtlsStateValue;
+    final rawDtls =
+        transport?.values['dtlsState'] ?? transport?.values['dtls_state'];
+    if (rawDtls is String &&
+        const {'new', 'connecting', 'connected', 'closed', 'failed'}
+            .contains(rawDtls)) {
+      dtlsStateValue = rawDtls;
+    }
+    final codecIn = v2CodecObjectFor(inReport?.values['codecId'] as String?, reports);
+    final codecOut =
+        v2CodecObjectFor(outReport?.values['codecId'] as String?, reports);
+    final localId = pair?.values['localCandidateId'] as String?;
+    final remoteId = pair?.values['remoteCandidateId'] as String?;
+    StatsReport? candidateReport(String? id) {
+      if (id is! String || id.isEmpty) return null;
+      for (final report in reports) {
+        if ((report.type == 'local-candidate' ||
+                report.type == 'remote-candidate') &&
+            report.id == id) {
+          return report;
+        }
+      }
+      return null;
+    }
+
+    final payload = _v2MediaTracker.next(
+      sending: _v2SendingState,
+      dtlsState: dtlsStateValue,
+      codecIn: codecIn,
+      codecOut: codecOut,
+      localCandidate: v2CandidateObjectFor(candidateReport(localId)),
+      remoteCandidate: v2CandidateObjectFor(candidateReport(remoteId)),
+    );
+    if (payload == null) return;
+    binding.mediaSnapshot(_v2PeerEpoch, payload);
+  }
+
+  /// Duration already tracked by the V1 collector, not a second Dart reporting clock.
+  double? get existingCallDurationMs => _callReportCollector?.elapsedDurationMilliseconds;
 
   /// Posts the collected call report to voice-sdk-proxy.
   /// Should be called after stopStats() when the call ends.
@@ -1692,7 +2048,7 @@ class Peer {
     String? telnyxLegId,
   }) async {
     if (_callReportCollector == null) {
-      GlobalLogger().d('Peer :: No call report collector to post');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Peer :: No call report collector to post');
       return;
     }
 
@@ -1700,13 +2056,13 @@ class Peer {
     final host = _txClient.socketHost;
 
     if (callReportId == null) {
-      GlobalLogger()
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .d('Peer :: Cannot post call report: callReportId not available');
       return;
     }
 
     if (host == null) {
-      GlobalLogger()
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .e('Peer :: Cannot post call report: socket host not available');
       return;
     }
@@ -1750,6 +2106,8 @@ class Peer {
   }
 
   Future<void> _cleanSessions() async {
+    _v2StatsTimer?.cancel();
+    _v2StatsTimer = null;
     _stopNegotiationTimer();
     _stopTrickleIceTimer();
     _statsManager?.stopStatsReporting();
@@ -1763,6 +2121,7 @@ class Peer {
       _localStream = null;
     }
     for (final sess in _sessions.values) {
+      if (_txClient.callReportV2Owner.enabled) await captureFinalV2Stats(sess.sid);
       await sess.peerConnection?.close();
       await sess.peerConnection?.dispose();
       await sess.dc?.close();
@@ -1801,12 +2160,12 @@ class Peer {
 
         final timeSinceLastCandidate =
             DateTime.now().difference(_lastCandidateTime!).inMilliseconds;
-        GlobalLogger().d(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
           'Time since last candidate: ${timeSinceLastCandidate}ms',
         );
 
         if (timeSinceLastCandidate >= _negotiationTimeout) {
-          GlobalLogger().d('Negotiation timeout reached');
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d('Negotiation timeout reached');
           _onNegotiationComplete?.call();
           _stopNegotiationTimer();
         }
@@ -1850,7 +2209,7 @@ class Peer {
       const Duration(milliseconds: _trickleIceFallbackTimeoutMs),
       () {
         if (!_endOfCandidatesSent && _currentTrickleCallId != null) {
-          GlobalLogger().i(
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
             'Trickle ICE fallback timeout reached (${_trickleIceFallbackTimeoutMs}ms) - sending end of candidates',
           );
           _sendEndOfCandidatesAndCleanup(_currentTrickleCallId!);
@@ -1874,7 +2233,7 @@ class Peer {
       _sendEndOfCandidates(callId);
       _endOfCandidatesSent = true;
       _stopTrickleIceTimer();
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: End of candidates sent and timer cleaned up for call $callId',
       );
     }
@@ -1900,12 +2259,12 @@ class Peer {
       );
 
       final String jsonCandidateMessage = jsonEncode(candidateMessage);
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: Sending trickle ICE candidate: ${candidate.candidate} (sdpMid: ${candidateParams.sdpMid}, sdpMLineIndex: ${candidateParams.sdpMLineIndex})',
       );
       _send(jsonCandidateMessage);
     } catch (e) {
-      GlobalLogger().e('Peer :: Error sending trickle ICE candidate: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error sending trickle ICE candidate: $e');
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpSendFailed,
         originalError: e,
@@ -1930,10 +2289,10 @@ class Peer {
 
       final String jsonEndOfCandidatesMessage =
           jsonEncode(endOfCandidatesMessage);
-      GlobalLogger().i('Peer :: Sending end of candidates signal');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Sending end of candidates signal');
       _send(jsonEndOfCandidatesMessage);
     } catch (e) {
-      GlobalLogger().e('Peer :: Error sending end of candidates: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error sending end of candidates: $e');
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpSendFailed,
         originalError: e,
@@ -1950,7 +2309,7 @@ class Peer {
     int sdpMLineIndex,
   ) {
     try {
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: Handling remote candidate for call $callId: $candidateStr',
       );
 
@@ -1975,9 +2334,9 @@ class Peer {
 
         // Add the candidate to the peer connection
         session.peerConnection!.addCandidate(candidate).then((_) {
-          GlobalLogger().i('Peer :: Successfully added remote candidate');
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Successfully added remote candidate');
         }).catchError((error) {
-          GlobalLogger().e('Peer :: Error adding remote candidate: $error');
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error adding remote candidate: $error');
           _txClient.emitStructuredErrorCode(
             TelnyxErrorCodes.sdpSendFailed,
             originalError: error,
@@ -1985,7 +2344,7 @@ class Peer {
           );
         });
       } else {
-        GlobalLogger().w(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).w(
           'Peer :: No session or peer connection available for call $callId',
         );
         // Store the candidate for later if session is not ready yet
@@ -1998,12 +2357,12 @@ class Peer {
               sdpMLineIndex,
             ),
           );
-          GlobalLogger()
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
               .i('Peer :: Stored remote candidate for later processing');
         }
       }
     } catch (e) {
-      GlobalLogger().e('Peer :: Error handling remote candidate: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error handling remote candidate: $e');
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpSendFailed,
         originalError: e,
@@ -2019,13 +2378,13 @@ class Peer {
   /// peer session is always keyed by this peer's own id.
   Future<void> startIceRenegotiation(String callId, String sessionId) async {
     try {
-      GlobalLogger().i('Peer :: Starting ICE renegotiation for call: $callId');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Starting ICE renegotiation for call: $callId');
       final session = _sessions[_selfId];
       if (session != null) {
         onCallStateChange?.call(session, CallState.renegotiation);
         final peerConnection = session.peerConnection;
         if (peerConnection == null) {
-          GlobalLogger()
+          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
               .e('Peer :: No peer connection found for session: $_selfId');
           return;
         }
@@ -2044,7 +2403,7 @@ class Peer {
         // Set the local description with the new local SDP
         await peerConnection.setLocalDescription(offer);
 
-        GlobalLogger().i(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
           'Peer :: Created new offer with ICE restart, waiting for ICE candidates...',
         );
 
@@ -2055,7 +2414,7 @@ class Peer {
           if (localDescription != null && localDescription.sdp != null) {
             _sendUpdateMediaMessage(callId, sessionId, localDescription.sdp!);
           } else {
-            GlobalLogger()
+            GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
                 .e('Peer :: No local description found with ICE candidates');
           }
         });
@@ -2063,10 +2422,10 @@ class Peer {
         // Start negotiation timer
         _startNegotiationTimer();
       } else {
-        GlobalLogger().e('Peer :: No session found for ID: $_selfId');
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: No session found for ID: $_selfId');
       }
     } catch (e) {
-      GlobalLogger().e('Peer :: Error during ICE renegotiation: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error during ICE renegotiation: $e');
       // Report ICE-restart failures through the structured error API.
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.iceRestartFailed,
@@ -2079,7 +2438,7 @@ class Peer {
   /// Sends the updateMedia modify message with the new SDP
   void _sendUpdateMediaMessage(String callId, String sessionId, String sdp) {
     try {
-      GlobalLogger().i('Peer :: Sending updateMedia message for call: $callId');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Sending updateMedia message for call: $callId');
 
       // Create dialog params with required callID field
       final dialogParams = DialogParams(
@@ -2100,11 +2459,11 @@ class Peer {
       );
 
       final jsonMessage = jsonEncode(modifyMessage.toJson());
-      GlobalLogger().i('Peer :: Sending modify message: $jsonMessage');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i('Peer :: Sending modify message: $jsonMessage');
 
       _socket.send(jsonMessage);
     } catch (e) {
-      GlobalLogger().e('Peer :: Error sending updateMedia message: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error sending updateMedia message: $e');
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpSendFailed,
         originalError: e,
@@ -2117,23 +2476,23 @@ class Peer {
   Future<void> handleUpdateMediaResponse(UpdateMediaResponse response) async {
     try {
       if (response.action != 'updateMedia') {
-        GlobalLogger()
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
             .w('Peer :: Unexpected action in response: ${response.action}');
         return;
       }
 
       if (response.sdp.isEmpty) {
-        GlobalLogger().e('Peer :: No SDP in updateMedia response');
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: No SDP in updateMedia response');
         return;
       }
 
       final callId = response.callID;
-      GlobalLogger()
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Received updateMedia response for call: $callId');
 
       final session = _sessions[_selfId];
       if (session == null) {
-        GlobalLogger().e('Peer :: No session found for ID: $_selfId');
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: No session found for ID: $_selfId');
         return;
       }
 
@@ -2141,11 +2500,11 @@ class Peer {
       final remoteDescription = RTCSessionDescription(response.sdp, 'answer');
       await session.peerConnection?.setRemoteDescription(remoteDescription);
 
-      GlobalLogger().i(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
         'Peer :: ICE renegotiation completed successfully for call: $callId',
       );
     } catch (e) {
-      GlobalLogger().e('Peer :: Error handling updateMedia response: $e');
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e('Peer :: Error handling updateMedia response: $e');
       _txClient.emitStructuredErrorCode(
         TelnyxErrorCodes.sdpSetRemoteDescriptionFailed,
         originalError: e,
@@ -2273,14 +2632,14 @@ class Peer {
     List<Map<String, dynamic>>? preferredCodecs,
   ) async {
     if (preferredCodecs == null || preferredCodecs.isEmpty) {
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: ApplyPreferredCodec :: No codec preferences provided, using defaults',
       );
       return;
     }
 
     try {
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: ApplyPreferredCodec :: Attempting to apply ${preferredCodecs.length} codec preferences',
       );
 
@@ -2289,13 +2648,13 @@ class Peer {
           await CodecUtils.findAudioTransceiver(peerConnection);
 
       if (audioTransceiver == null) {
-        GlobalLogger().w(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).w(
           'Peer :: ApplyPreferredCodec :: No audio transceiver found, cannot apply codec preferences',
         );
         return;
       }
 
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: ApplyPreferredCodec :: Audio transceiver found, converting codec maps to capabilities',
       );
 
@@ -2304,24 +2663,24 @@ class Peer {
           CodecUtils.convertAudioCodecMapsToCapabilities(preferredCodecs);
 
       if (codecCapabilities.isEmpty) {
-        GlobalLogger().w(
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).w(
           'Peer :: No valid codec capabilities created, using defaults',
         );
         return;
       }
 
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: ApplyPreferredCodec :: Applying ${codecCapabilities.length} codec capabilities to transceiver',
       );
 
       // Apply codec preferences to transceiver
       await audioTransceiver.setCodecPreferences(codecCapabilities);
 
-      GlobalLogger().d(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).d(
         'Peer :: Successfully applied codec preferences. Order: ${codecCapabilities.map((c) => c.mimeType).toList()}',
       );
     } catch (e) {
-      GlobalLogger().e(
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e(
         'Peer :: Error applying codec preferences: $e',
       );
     }
