@@ -19,6 +19,7 @@ dependencies:
   uuid: ^4.5.1
   just_audio: ^0.9.43
   shared_preferences: ^2.4.0
+  flutter_secure_storage: ^9.2.0
   connectivity_plus: ^6.1.2
   http: ^1.2.0
   path_provider: ^2.1.0

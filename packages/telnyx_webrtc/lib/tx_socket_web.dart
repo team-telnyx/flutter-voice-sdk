@@ -4,6 +4,7 @@ import 'dart:html';
 
 import 'package:telnyx_webrtc/tx_socket_ping_metrics.dart';
 import 'package:telnyx_webrtc/utils/logging/global_logger.dart';
+import 'package:telnyx_webrtc/utils/logging/log_redactor.dart';
 
 /// Message callback for when a message is received
 typedef OnMessageCallback = void Function(dynamic msg);
@@ -95,9 +96,14 @@ class TxSocket with TxSocketPingMetricsMixin {
     final socket = _socket;
     if (socket != null && socket.readyState == WebSocket.OPEN) {
       socket.send(data);
-      GlobalLogger(onReport: callReportV2Owner?.consoleLog).i('TxSocket :: Send : ${data?.toString().trim()}');
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).i(
+        'TxSocket :: Send : ${LogRedactor.redact(data?.toString() ?? '').trim()}',
+      );
     } else {
-      GlobalLogger(onReport: callReportV2Owner?.consoleLog).d('WebSocket not connected, message $data not sent');
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).d(
+        'WebSocket not connected, '
+        'message ${LogRedactor.redact(data?.toString() ?? '')} not sent',
+      );
     }
   }
 

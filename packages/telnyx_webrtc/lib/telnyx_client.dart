@@ -31,7 +31,9 @@ import 'package:telnyx_webrtc/utils/codec_utils.dart';
 import 'package:telnyx_webrtc/utils/constants.dart';
 import 'package:telnyx_webrtc/utils/logging/custom_logger.dart';
 import 'package:telnyx_webrtc/utils/logging/default_logger.dart';
+import 'package:telnyx_webrtc/utils/logging/log_collector.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
+import 'package:telnyx_webrtc/utils/logging/log_redactor.dart';
 import 'package:telnyx_webrtc/utils/preference_storage.dart';
 import 'package:telnyx_webrtc/services/incoming_push_id_store.dart';
 import 'package:telnyx_webrtc/services/pending_push_receipt.dart';
@@ -1642,9 +1644,12 @@ class TelnyxClient {
   /// The startup recovery marker awaiting reattachment (inspection/testing).
   StoredActiveCalls? get pendingReattach => _pendingReattach;
 
-  /// Defensively read a fresh persisted reconnect session id for URL injection.
-  /// Returns null (leaving the URL unchanged) on any storage failure or when
-  /// nothing fresh is stored.
+  /// Defensively read a fresh persisted reconnect session id for URL
+  /// injection (VSDK-418; restored on the URL per the VSDK-1319 review —
+  /// voice-sdk-proxy routes reconnect/reattach on the `voice_sdk_id` query
+  /// param). The value is never INFO-logged and LogCollector redaction keeps
+  /// it out of collected logs and call reports. Returns null (leaving the
+  /// URL unchanged) on any storage failure or when nothing fresh is stored.
   Future<String?> _resolveReconnectVoiceSdkId() async {
     try {
       return await ReconnectTokenStore.getReconnectSessionId();
@@ -1881,6 +1886,11 @@ class TelnyxClient {
   bool _earlySDP = false;
 
   /// Build the host address with region support
+  ///
+  /// The reconnect identity (voice_sdk_id) rides on the URL query so
+  /// voice-sdk-proxy can route reconnect/reattach (VSDK-1319 review), but it
+  /// is never INFO-logged and LogCollector redaction keeps the value out of
+  /// collected logs and uploaded call reports.
   String _buildHostAddress(Config config, {String? voiceSdkId}) {
     // Use the configured server URL instead of hardcoded default
     String baseHost = _serverConfiguration.socketUrl;
@@ -1900,7 +1910,9 @@ class TelnyxClient {
       ).i('Using region-specific host: $baseHost');
     }
 
-    // Add voice SDK ID if provided
+    // Add voice SDK ID if provided. Only the URL carries it — it is never
+    // INFO-logged and stays out of collected logs and call reports via
+    // LogCollector redaction (VSDK-1319 review).
     if (voiceSdkId != null) {
       final uri = Uri.parse(baseHost);
       final newUri = uri.replace(queryParameters: {'voice_sdk_id': voiceSdkId});
@@ -1908,6 +1920,15 @@ class TelnyxClient {
     }
 
     return baseHost;
+  }
+
+  /// Returns [hostAddress] with its `voice_sdk_id` query parameter removed —
+  /// for log lines and stored report metadata only. The routing param stays
+  /// on the URL used to connect (VSDK-1319 review) but is never INFO-logged
+  /// and never reaches uploaded call reports. Falls back to [hostAddress]
+  /// when it cannot be parsed as a URI.
+  String _logSafeHostAddress(String hostAddress) {
+    return LogCollector.stripVoiceSdkIdFromUrl(hostAddress);
   }
 
   CredentialConfig? _storedCredentialConfig;
@@ -3003,11 +3024,17 @@ class TelnyxClient {
       _pushMetaData = pushMetaData;
     }
     try {
-      if (pushMetaData?.voiceSdkId != null) {
+      // voice_sdk_id stays on the URL so voice-sdk-proxy can route
+      // reconnect/reattach (VSDK-1319 review) but is never INFO-logged;
+      // LogCollector redaction keeps the value out of collected logs and
+      // call reports.
+      final String? voiceSdkId = pushMetaData?.voiceSdkId;
+      if (voiceSdkId != null) {
         txSocket.hostAddress =
-            '${_serverConfiguration.socketUrl}?voice_sdk_id=${pushMetaData?.voiceSdkId}';
+        txSocket.hostAddress =
+            '${_serverConfiguration.socketUrl}?voice_sdk_id=$voiceSdkId';
         GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
-          'Connecting to WebSocket with voice_sdk_id :: ${pushMetaData?.voiceSdkId}',
+          'TelnyxClient._connectWithCallBack: connecting to WebSocket with reconnect routing',
         );
       } else {
         txSocket.hostAddress = _serverConfiguration.socketUrl;
@@ -3070,10 +3097,13 @@ class TelnyxClient {
     required bool updateStateOnClose,
   }) {
     txSocket.hostAddress = hostAddress;
-    _socketHost = hostAddress; // Store for call report endpoint
+    // The call-report host (and the INFO connect log) must not carry the
+    // reconnect-identity query (VSDK-1319 review): the routing param stays
+    // on the URL itself, never in reports or logs.
+    _socketHost = _logSafeHostAddress(hostAddress);
     GlobalLogger(
       onReport: callReportV2Owner.consoleLog,
-    ).i('connecting to WebSocket $hostAddress');
+    ).i('connecting to WebSocket ${_logSafeHostAddress(hostAddress)}');
     txSocket
       ..callReportV2Owner = callReportV2Owner
       ..onOpen = () {
@@ -3150,7 +3180,9 @@ class TelnyxClient {
     // inject it as voice_sdk_id before the initial connection — but only for
     // a real reattach (push answer, recovery reconnect, or a cold start
     // inside the 90 s window). Fresh logins stay clean so the configured
-    // region decides the gateway (VSDK-1197).
+    // region decides the gateway (VSDK-1197). The URL param is never
+    // INFO-logged and is stripped from collected logs and uploaded call
+    // reports (VSDK-1319 review).
     unawaited(() async {
       await _dropReconnectIdentityIfRegionChanged(tokenConfig);
       final String? resolvedVoiceSdkId = await _isReattachConnect()
@@ -3215,7 +3247,9 @@ class TelnyxClient {
     // inject it as voice_sdk_id before the initial connection — but only for
     // a real reattach (push answer, recovery reconnect, or a cold start
     // inside the 90 s window). Fresh logins stay clean so the configured
-    // region decides the gateway (VSDK-1197).
+    // region decides the gateway (VSDK-1197). The URL param is never
+    // INFO-logged and is stripped from collected logs and uploaded call
+    // reports (VSDK-1319 review).
     unawaited(() async {
       await _dropReconnectIdentityIfRegionChanged(credentialConfig);
       final String? resolvedVoiceSdkId = await _isReattachConnect()
@@ -3276,10 +3310,13 @@ class TelnyxClient {
     ).i('connecting to WebSocket $_serverConfiguration.socketUrl');
     try {
       if (_pushMetaData != null) {
+        // voice_sdk_id stays on the URL for proxy routing (VSDK-1319 review)
+        // but is never INFO-logged; LogCollector redaction keeps the value
+        // out of collected logs and call reports.
         txSocket.hostAddress =
             '${_serverConfiguration.socketUrl}?voice_sdk_id=${_pushMetaData?.voiceSdkId}';
         GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
-          'Connecting to WebSocket with voice_sdk_id :: ${_pushMetaData?.voiceSdkId}',
+          'connecting to WebSocket with reconnect routing',
         );
       } else {
         txSocket.hostAddress = _serverConfiguration.socketUrl;
@@ -3723,7 +3760,7 @@ class TelnyxClient {
     final String jsonLoginMessage = jsonEncode(loginMessage);
     GlobalLogger(
       onReport: callReportV2Owner.consoleLog,
-    ).i('Token Login Message $jsonLoginMessage');
+    ).i(LogRedactor.redact('Token Login Message $jsonLoginMessage'));
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
@@ -5526,9 +5563,12 @@ class TelnyxClient {
               messageJson,
             );
             if (clientReadyMessage.voiceSdkId != null) {
+              // The reconnect identity is never INFO-logged (VSDK-1319
+              // review); LogCollector redaction covers the legacy form as a
+              // defense for log streams outside this SDK.
               GlobalLogger(
                 onReport: callReportV2Owner.consoleLog,
-              ).i('VoiceSdkID :: ${clientReadyMessage.voiceSdkId}');
+              ).i('VoiceSdkID :: (redacted)');
               _pushMetaData = PushMetaData(
                 callerNumber: null,
                 callerName: null,

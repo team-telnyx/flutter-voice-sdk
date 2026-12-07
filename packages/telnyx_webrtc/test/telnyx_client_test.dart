@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/gateway_state.dart';
 import 'package:telnyx_webrtc/model/push_notification.dart';
+import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
 
@@ -16,6 +17,14 @@ import 'telnyx_client_test.mocks.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   SharedPreferences.setMockInitialValues({});
+
+  setUp(() {
+    // VSDK-1317 review: reconnect-identity storage must never reach
+    // the unmocked secure-storage channel in tests.
+    ReconnectTokenStore.setSecureBackendForTesting(
+      InMemorySecureReconnectStorage(),
+    );
+  });
 
   test('verify that connect updates boolean properly', () {
     final telnyxClient = TelnyxClient();

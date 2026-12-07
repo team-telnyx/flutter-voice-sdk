@@ -1,5 +1,6 @@
 import 'package:logger/logger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:telnyx_flutter_webrtc/utils/secure_credential_store.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/tx_server_configuration.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
@@ -8,6 +9,11 @@ import 'package:telnyx_flutter_webrtc/utils/custom_sdk_logger.dart';
 
 /// A utility class to help with retrieving stored configuration.
 class ConfigHelper {
+  /// Secrets (SIP password, SIP token, push token) live in secure storage,
+  /// not SharedPreferences — see [SecureCredentialStore].
+  static final SecureCredentialStore _secureCredentials =
+      SecureCredentialStore();
+
   /// SharedPreferences key holding the main-isolate CallKit heartbeat: the
   /// epoch milliseconds of the last liveness signal from the main isolate.
   static const String _callKitOwnerHeartbeatKey =
@@ -161,17 +167,22 @@ class ConfigHelper {
     return fresh;
   }
 
-  /// Retrieves stored Credential configuration from SharedPreferences.
+  /// Retrieves stored Credential configuration from secure storage plus
+  /// SharedPreferences.
   /// Returns null if required fields are missing.
   static Future<CredentialConfig?> getCredentialConfigFromPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final sipUser = prefs.getString('sipUser');
-      final sipPassword = prefs.getString('sipPassword');
       final sipName = prefs.getString('sipName');
       final sipNumber = prefs.getString('sipNumber');
-      final notificationToken = prefs.getString('notificationToken');
       final forceRelayCandidate = prefs.getBool('forceRelayCandidate') ?? false;
+      final sipPassword = await _secureCredentials.read(
+        SecureCredentialStore.sipPasswordKey,
+      );
+      final notificationToken = await _secureCredentials.read(
+        SecureCredentialStore.notificationTokenKey,
+      );
 
       if (sipUser != null &&
           sipPassword != null &&
@@ -209,16 +220,21 @@ class ConfigHelper {
     return null;
   }
 
-  /// Retrieves stored Token configuration from SharedPreferences.
+  /// Retrieves stored Token configuration from secure storage plus
+  /// SharedPreferences.
   /// Returns null if required fields are missing.
   static Future<TokenConfig?> getTokenConfigFromPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final token = prefs.getString('token');
       final sipName = prefs.getString('sipName');
       final sipNumber = prefs.getString('sipNumber');
-      final notificationToken = prefs.getString('notificationToken');
       final forceRelayCandidate = prefs.getBool('forceRelayCandidate') ?? false;
+      final token = await _secureCredentials.read(
+        SecureCredentialStore.tokenKey,
+      );
+      final notificationToken = await _secureCredentials.read(
+        SecureCredentialStore.notificationTokenKey,
+      );
 
       if (token != null && sipName != null && sipNumber != null) {
         return TokenConfig(

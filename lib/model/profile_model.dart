@@ -56,15 +56,18 @@ class Profile {
     );
   }
 
+  /// Serializable form used by [ProfileProvider] to persist profiles.
+  ///
+  /// The secret fields ([token], [sipPassword] and [notificationToken]) are
+  /// intentionally omitted: they belong in [SecureCredentialStore] (iOS
+  /// Keychain / Android EncryptedSharedPreferences), never in the plaintext
+  /// SharedPreferences blobs this map feeds.
   Map<String, dynamic> toJson() {
     return {
       'isTokenLogin': isTokenLogin,
-      'token': token,
       'sipUser': sipUser,
-      'sipPassword': sipPassword,
       'sipCallerIDName': sipCallerIDName,
       'sipCallerIDNumber': sipCallerIDNumber,
-      'notificationToken': notificationToken,
       'isDebug': isDebug,
       'region': region.value,
       'fallbackOnRegionFailure': fallbackOnRegionFailure,

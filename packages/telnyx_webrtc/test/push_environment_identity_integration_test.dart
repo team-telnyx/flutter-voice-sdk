@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/push_notification.dart';
+import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
@@ -26,6 +27,12 @@ void main() {
   late TelnyxClient client;
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // VSDK-1317 review: make reconnect-identity storage deterministic in
+    // this suite - an unmocked secure-storage channel can resolve on the
+    // event loop and race the connect wiring under CI load.
+    ReconnectTokenStore.setSecureBackendForTesting(
+      InMemorySecureReconnectStorage(),
+    );
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     socket = RecordingSocket();
     client = TelnyxClient(connectivityChanges: () => const Stream.empty())
