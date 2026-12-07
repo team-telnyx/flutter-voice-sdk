@@ -11,6 +11,7 @@ import 'package:telnyx_webrtc/model/push_notification.dart';
 import 'package:telnyx_webrtc/model/tx_server_configuration.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
+import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
 
@@ -46,6 +47,13 @@ void main() {
   setUp(() {
     // VSDK-1197 push/reconnect identity checks read SharedPreferences.
     SharedPreferences.setMockInitialValues({});
+    // The merged reconnect-identity store resolves through the
+    // secure-storage channel; an unmocked channel reply lands on the event
+    // loop and can race the connect wiring. Make the storage deterministic,
+    // as the VSDK-1317 suites do.
+    ReconnectTokenStore.setSecureBackendForTesting(
+      InMemorySecureReconnectStorage(),
+    );
     nativeCalls.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {

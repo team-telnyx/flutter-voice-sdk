@@ -3031,7 +3031,6 @@ class TelnyxClient {
       final String? voiceSdkId = pushMetaData?.voiceSdkId;
       if (voiceSdkId != null) {
         txSocket.hostAddress =
-        txSocket.hostAddress =
             '${_serverConfiguration.socketUrl}?voice_sdk_id=$voiceSdkId';
         GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
           'TelnyxClient._connectWithCallBack: connecting to WebSocket with reconnect routing',
