@@ -2630,6 +2630,23 @@ class TelnyxClient {
 
     await _observePushProcessingStarted(pushMetaData);
 
+    if (credentialConfig == null && tokenConfig == null) {
+      // Without a config the socket would open but never log in, so the
+      // server never re-delivers the parked INVITE and (for an answer) the
+      // pending-answer timeout later ends the call. Fail loudly instead.
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).e(
+        'TelnyxClient.handlePushNotification: no CredentialConfig or '
+        'TokenConfig provided - cannot log in to handle push for call '
+        '${pushMetaData.callId}; ignoring it',
+      );
+      _observePushProcessingResult(
+        metadata: pushMetaData,
+        outcome: TelnyxV2PushVocabulary.outcomeRejected,
+        reason: 'missing_login_config',
+      );
+      return;
+    }
+
     if (pushMetaData.isDecline == true) {
       // The call is being declined: consume the stored push handoff for this
       // call so a later launch cannot re-handle the already-declined
