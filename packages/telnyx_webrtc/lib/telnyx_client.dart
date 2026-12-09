@@ -5056,6 +5056,58 @@ class TelnyxClient {
     dispose();
   }
 
+  /// Upper bound for awaiting a full Call Report V2 flush (drain + linger),
+  /// mirroring the native SDK's `CALL_REPORT_V2_FLUSH_TIMEOUT_MS` (t057).
+  static const Duration callReportV2FlushTimeout = Duration(milliseconds: 4000);
+
+  /// Linger after the drain so the shared telemetry runtime forwards the
+  /// handed frames before the transport is closed or the network is blocked
+  /// again: a drained queue means the records left the local queue, not that
+  /// the server received them (t057). The window is owned by the reporting
+  /// owner so the flush waits share one timing seam.
+  static const Duration callReportV2FlushLinger = CallReportV2Owner.flushLinger;
+
+  /// Waits at most [timeout] (hard cap [callReportV2FlushTimeout]) for every
+  /// locally recorded Call Report V2 frame to leave this process: first a
+  /// bounded drain of the pending queue (observations handed to the telemetry
+  /// transport), then a linger ([callReportV2FlushLinger]) so the proxy
+  /// forwards the handed frames before the transport is closed or the network
+  /// is blocked again.
+  ///
+  /// This is a drain plus linger, not an acknowledged flush: the shared
+  /// reporting runtime exposes no acknowledgement or in-flight count and the
+  /// telemetry transport carries no per-frame acks, so a returned true means
+  /// the records left the local queue and lingered, never that the server
+  /// received them. The linger runs regardless of the drain outcome so
+  /// partially handed frames still get forwarded.
+  ///
+  /// Returns promptly (true, nothing to wait for) when reporting is disabled,
+  /// the owner is shut down, the configuration is capture-only, or nothing is
+  /// pending. Best effort only; never block a call's critical path: await it
+  /// in app-scoped cleanup after the call action completed (for example
+  /// before ending a call foreground service).
+  Future<bool> awaitCallReportV2Flush({
+    Duration timeout = callReportV2FlushTimeout,
+  }) async {
+    if (!callReportV2Owner.sendsToServer) return true;
+    final boundedTimeout = timeout > callReportV2FlushTimeout
+        ? callReportV2FlushTimeout
+        : timeout;
+    final drainBudget = boundedTimeout - callReportV2FlushLinger;
+    bool drained;
+    try {
+      drained = await callReportV2Owner.awaitDrain(
+        drainBudget < Duration.zero ? Duration.zero : drainBudget,
+      );
+    } catch (_) {
+      drained = false;
+    }
+    // The linger runs regardless of the drain outcome so partially handed
+    // frames still get forwarded.
+    await callReportV2Owner.lingerForFlush();
+    return drained;
+  }
+
   /// WebSocket Event Handlers
   void _onOpen() {
     GlobalLogger(

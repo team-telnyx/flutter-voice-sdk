@@ -50,6 +50,9 @@ final class CallReportV2Options {
 const int _operationRetryLimit = 8;
 const Duration _operationRetryDelay = Duration(seconds: 2);
 
+/// Cadence for bounded waits on the pending reporting queue.
+const Duration _flushPollInterval = Duration(milliseconds: 25);
+
 final class _Operation {
   _Operation(this.run, this.rejected, this.critical);
   final Future<void> Function(TelnyxV2Client) run;
@@ -372,6 +375,25 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         : 'production';
   }
 
+  /// Upper bound the owner applies to a single drain wait when one is driven
+  /// through [awaitDrain], mirroring the shared reporting runtime's internal
+  /// drain cap (`awaitV2TelemetryDrain`): a bounded flush waits at most this
+  /// long for the pending queue to empty, whatever budget the caller asked
+  /// for. Callers that own their own larger budget (for example
+  /// [flushShutdown]) wait directly on the idle state instead.
+  static const Duration flushDrainCap = Duration(milliseconds: 1500);
+
+  /// Linger the flush awaits after a drain so the telemetry proxy forwards
+  /// handed frames before the transport is closed or the network is blocked
+  /// again (t057); owned here so [TelnyxClient.awaitCallReportV2Flush] and
+  /// the tests share one timing seam.
+  static const Duration flushLinger = Duration(milliseconds: 2000);
+
+  /// Wait seam for the flush helpers: production awaits a real timer. Tests
+  /// replace it with a fake clock so the bounded waits stay deterministic.
+  @visibleForTesting
+  Future<void> Function(Duration duration) flushWaitFor = Future<void>.delayed;
+
   late Future<TelnyxV2Client?> _client;
   final _pending = Queue<_Operation>();
   final _calls = <String, CallReportV2Call>{};
@@ -513,6 +535,48 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       }
     } finally {
       _working = false;
+    }
+  }
+
+  /// Whether queued observations reach the telemetry transport. `false` when
+  /// reporting is disabled, the owner was shut down (its queue was rejected
+  /// and cleared), or the configuration is capture-only: in all three cases a
+  /// flush has nothing to wait for and may return promptly.
+  bool get sendsToServer => _enabled && !_closed && !_captureOnly;
+
+  /// Waits at most [maxWait] (capped at [flushDrainCap]) for the pending
+  /// reporting queue to drain: every queued observation handed to the
+  /// telemetry transport. Drained means handed, not received: the shared
+  /// reporting runtime (telnyx_kmp) exposes no acknowledgement or in-flight
+  /// count, so this is never a server acknowledgement. Returns false when the
+  /// deadline expired first; a shut-down owner reports true because its
+  /// remaining records were rejected locally.
+  Future<bool> awaitDrain([Duration maxWait = flushDrainCap]) {
+    return _waitForIdle(
+      maxWait < flushDrainCap ? maxWait : flushDrainCap,
+    );
+  }
+
+  /// Lingers for [flushLinger] so the telemetry proxy forwards the handed
+  /// frames before the transport is closed or the network is blocked again
+  /// (t057).
+  Future<void> lingerForFlush() => flushWaitFor(flushLinger);
+
+  /// Shared bounded wait for the reporting queue to reach an idle state. The
+  /// wait consumes the poll cadence through [flushWaitFor] until either the
+  /// queue is idle or [maxWait] elapsed, so the bound holds without a wall
+  /// clock and stays deterministic under a fake clock.
+  Future<bool> _waitForIdle(Duration maxWait) async {
+    final remaining = maxWait < Duration.zero ? Duration.zero : maxWait;
+    var waited = Duration.zero;
+    while (true) {
+      if (_closed || (_pending.isEmpty && !_working)) return true;
+      if (waited >= remaining) return false;
+      final step = remaining - waited < _flushPollInterval
+          ? remaining - waited
+          : _flushPollInterval;
+      await flushWaitFor(step);
+      waited += step;
     }
   }
 
@@ -940,11 +1004,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   /// the telemetry transport instead of having them rejected by an immediate
   /// [shutdown].
   Future<void> flushShutdown({Duration maxWait = const Duration(seconds: 3)}) async {
-    final deadline = DateTime.now().add(maxWait);
-    while (DateTime.now().isBefore(deadline)) {
-      if (!_working && _pending.isEmpty) break;
-      await Future<void>.delayed(const Duration(milliseconds: 10));
-    }
+    await _waitForIdle(maxWait);
     shutdown();
   }
 }
