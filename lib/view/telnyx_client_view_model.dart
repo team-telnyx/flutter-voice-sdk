@@ -38,6 +38,7 @@ import 'package:telnyx_webrtc/model/tx_server_configuration.dart';
 import 'package:telnyx_flutter_webrtc/utils/config_helper.dart';
 import 'package:telnyx_flutter_webrtc/utils/media_recovery_helper.dart';
 import 'package:telnyx_flutter_webrtc/utils/call_acceptance_guard.dart';
+import 'package:telnyx_flutter_webrtc/utils/android_callkit_flush_stop.dart';
 import 'package:telnyx_flutter_webrtc/service/notification_service.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
 
@@ -256,6 +257,45 @@ class TelnyxClientViewModel with ChangeNotifier {
     }
   }
 
+  /// The deferred CallKit teardown for ended calls (t057): the
+  /// flutter_callkit_incoming foreground service stops only after the
+  /// Call Report V2 records of the ended call are flushed, so a backgrounded
+  /// app keeps its network long enough to deliver them. Never called on iOS
+  /// or web (iOS ends CallKit calls immediately, unchanged).
+  AndroidCallkitFlushStop? _androidCallkitFlushStop;
+
+  AndroidCallkitFlushStop get androidCallkitFlushStop =>
+      _androidCallkitFlushStop ??= AndroidCallkitFlushStop(
+        flush: _telnyxClient.awaitCallReportV2Flush,
+        endCallkit: (ids, {required clearAll}) async {
+          // The plugin re-emits `actionCallEnded`/`actionCallDecline` for
+          // entries the app tears down itself; suppress the surface report
+          // for this window, as the immediate teardowns do today.
+          _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
+            const Duration(seconds: 2),
+          );
+          if (clearAll) {
+            await FlutterCallkitIncoming.endAllCalls();
+            return;
+          }
+          for (final id in ids) {
+            await FlutterCallkitIncoming.endCall(id);
+          }
+        },
+        callkitLive: () => true,
+        callActive: () =>
+            _telnyxClient.calls.isNotEmpty || _incomingInvite != null,
+      );
+
+  /// Ends the CallKit call [callId] (which stops the plugin's call foreground
+  /// service) after the Call Report V2 flush of the ended call completes
+  /// (bounded). With [clearAll] every CallKit entry is ended once no call is
+  /// live. Android-only: a no-op elsewhere.
+  void scheduleAndroidCallKitEnd(String? callId, {bool clearAll = false}) {
+    if (kIsWeb || !Platform.isAndroid) return;
+    androidCallkitFlushStop.schedule(callId: callId, clearAll: clearAll);
+  }
+
   /// State flow for inbound audio levels list
   final List<double> _inboundAudioLevels = [];
 
@@ -446,9 +486,13 @@ class TelnyxClientViewModel with ChangeNotifier {
 
           if (!kIsWeb) {
             if (currentCall?.callId != null || _incomingInvite != null) {
-              FlutterCallkitIncoming.endCall(
-                currentCall?.callId ?? _incomingInvite?.callID! ?? '',
-              );
+              final callKitId =
+                  currentCall?.callId ?? _incomingInvite?.callID ?? '';
+              if (Platform.isAndroid) {
+                scheduleAndroidCallKitEnd(callKitId);
+              } else {
+                FlutterCallkitIncoming.endCall(callKitId);
+              }
             }
           }
           break;
@@ -679,12 +723,16 @@ class TelnyxClientViewModel with ChangeNotifier {
               // End the specific CallKit call for the BYE'd call
               if (!kIsWeb && byeCallId != null) {
                 try {
-                  if (Platform.isAndroid && byeCallId != currentCall?.callId) {
-                    _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
-                      const Duration(seconds: 1),
-                    );
+                  if (Platform.isAndroid) {
+                    if (byeCallId != currentCall?.callId) {
+                      _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
+                        const Duration(seconds: 1),
+                      );
+                    }
+                    scheduleAndroidCallKitEnd(byeCallId);
+                  } else {
+                    await FlutterCallkitIncoming.endCall(byeCallId);
                   }
-                  await FlutterCallkitIncoming.endCall(byeCallId);
                 } catch (e) {
                   logger.w('Failed to end CallKit call $byeCallId: $e');
                 }
@@ -942,15 +990,8 @@ class TelnyxClientViewModel with ChangeNotifier {
   /// `actionCallEnded` events this triggers are ignored: no call is live.
   Future<void> _clearLingeringAndroidCallKit() async {
     if (kIsWeb || !Platform.isAndroid) return;
-    try {
-      _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
-        const Duration(seconds: 2),
-      );
-      TelnyxClient.clearPushMetaData();
-      await FlutterCallkitIncoming.endAllCalls();
-    } catch (e) {
-      logger.w('Failed to clear lingering CallKit calls: $e');
-    }
+    TelnyxClient.clearPushMetaData();
+    scheduleAndroidCallKitEnd(null, clearAll: true);
   }
 
   void _endCallFromPush(bool fromBye) {

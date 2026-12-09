@@ -687,7 +687,13 @@ class AndroidPushNotificationHandler
             // If an ID is reliably available in event.body['id'], use it to end the specific CallKit call.
             if (event.body?['id'] != null &&
                 event.body['id'].toString().isNotEmpty) {
-              await FlutterCallkitIncoming.endCall(event.body['id']);
+              // The decline is user-visible the moment the plugin clears its
+              // own ringing notification; ending the CallKit call (which
+              // stops the plugin's call foreground service) is deferred until
+              // the V2 records queued for this surface action are flushed.
+              txClientViewModel.scheduleAndroidCallKitEnd(
+                event.body['id'].toString(),
+              );
             } else {
               _logger.w(
                 '[PushNotificationHandler-Android] actionCallDecline: Could not end CallKit call without ID.',
