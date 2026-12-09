@@ -8,6 +8,7 @@ import 'package:telnyx_webrtc/model/call_state.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_codes.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_event.dart';
 import 'package:telnyx_webrtc/model/push_notification.dart';
+import 'package:telnyx_webrtc/model/verto/receive/received_message_body.dart';
 import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
@@ -1153,6 +1154,157 @@ void main() {
       final backend = ReconnectTokenStore.secureBackendForTesting
           as FlutterSecureReconnectStorage;
       expect(backend.aOptions.toMap()['encryptedSharedPreferences'], 'true');
+    });
+  });
+
+  group('VSDK-1424: reattach classification + empty-resume fallback', () {
+    late TelnyxClient client;
+    late _FakeTxSocket socket;
+
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
+      socket = _FakeTxSocket();
+      client = TelnyxClient(connectivityChanges: () => const Stream.empty())
+        ..txSocket = socket;
+    });
+
+    tearDown(() {
+      client.dispose();
+    });
+
+    test('StateParams parses reattached_sessions read-only', () {
+      final empty = StateParams.fromJson(
+        <String, dynamic>{'state': 'REGED', 'reattached_sessions': <dynamic>[]},
+      );
+      expect(empty.reattachedSessions, isEmpty);
+
+      final absent = StateParams.fromJson(
+        <String, dynamic>{'state': 'REGED'},
+      );
+      expect(absent.reattachedSessions, isNull);
+
+      // Parse-only: the wire shape is never written back (CLAUDE.md).
+      expect(empty.toJson().containsKey('reattached_sessions'), isFalse);
+    });
+
+    test(
+        'cold-start marker from a foreign session is not a reattach '
+        '(VSDK-1424)', () async {
+      await ReconnectTokenStore.setReconnectRegion('auto');
+      await ReconnectTokenStore.setReconnectSessionId('sess-123');
+      // The marker carries a session id that does not match the persisted
+      // reconnect identity: it must not carry the identity into the login.
+      await ReconnectTokenStore.setActiveCallsRecoveryMarker(
+        [StoredActiveCall(id: 'call-1', customHeaders: const [])],
+        'sess-999',
+      );
+
+      client.connectWithCredential(_credentialConfig());
+      await pumpEventQueue();
+
+      expect(client.txSocket.hostAddress, isNot(contains('voice_sdk_id')));
+    });
+
+    test(
+        'explicit empty reattached_sessions after a cold-start reattach REGED '
+        'falls back to a fresh login', () async {
+      await ReconnectTokenStore.setReconnectRegion('auto');
+      await ReconnectTokenStore.setReconnectSessionId('sess-123');
+      await ReconnectTokenStore.setActiveCallsRecoveryMarker(
+        [StoredActiveCall(id: 'call-1', customHeaders: const [])],
+        'sess-123',
+      );
+
+      client.connectWithCredential(_credentialConfig());
+      await pumpEventQueue();
+      expect(client.txSocket.hostAddress, contains('voice_sdk_id=sess-123'));
+      expect(socket.connectCount, 1);
+
+      // The backend confirms nothing was re-established for this login.
+      socket.emitMessage(
+        '{"jsonrpc":"2.0","id":"b","result":{"params":'
+        '{"state":"REGED","reattached_sessions":[]}}}',
+      );
+      await pumpEventQueue();
+
+      // The SDK reconnects fresh in-region: no identity on the new URL and
+      // the stale marker/identity are gone.
+      expect(socket.connectCount, 2, reason: 'the fallback reconnects fresh');
+      expect(client.txSocket.hostAddress, isNot(contains('voice_sdk_id')));
+      expect(await ReconnectTokenStore.getReconnectToken(), isNull);
+      expect(await ReconnectTokenStore.getReconnectSessionId(), isNull);
+      expect(await ReconnectTokenStore.getActiveCallsRecoveryMarker(), isNull);
+    });
+
+    test(
+        'grace-window empty resume: no recovered call after the gate falls '
+        'back to a fresh login', () async {
+      final gate = Completer<void>();
+      client.reattachGraceGate = gate.future;
+
+      await ReconnectTokenStore.setReconnectRegion('auto');
+      await ReconnectTokenStore.setReconnectSessionId('sess-123');
+      await ReconnectTokenStore.setActiveCallsRecoveryMarker(
+        [StoredActiveCall(id: 'call-1', customHeaders: const [])],
+        'sess-123',
+      );
+
+      client.connectWithCredential(_credentialConfig());
+      await pumpEventQueue();
+
+      // REGED without an explicit reattached_sessions field.
+      socket.emitMessage(
+        '{"jsonrpc":"2.0","id":"b","result":{"params":{"state":"REGED"}}}',
+      );
+      await pumpEventQueue();
+
+      // The grace window resolves with no re-established call.
+      gate.complete();
+      await pumpEventQueue();
+
+      expect(socket.connectCount, 2, reason: 'the fallback reconnects fresh');
+      expect(client.txSocket.hostAddress, isNot(contains('voice_sdk_id')));
+      expect(await ReconnectTokenStore.getReconnectToken(), isNull);
+      expect(await ReconnectTokenStore.getActiveCallsRecoveryMarker(), isNull);
+    });
+
+    test('grace-window keep: a recovered marker call prevents the fallback',
+        () async {
+      final gate = Completer<void>();
+      client.reattachGraceGate = gate.future;
+
+      await ReconnectTokenStore.setReconnectToken('server-vsid');
+      await ReconnectTokenStore.setReconnectRegion('auto');
+      await ReconnectTokenStore.setReconnectSessionId('sess-123');
+      await ReconnectTokenStore.setActiveCallsRecoveryMarker(
+        [StoredActiveCall(id: 'call-1', customHeaders: const [])],
+        'sess-123',
+      );
+      final call = client.call..callId = 'call-1';
+      client.calls['call-1'] = call;
+
+      client.connectWithCredential(_credentialConfig());
+      await pumpEventQueue();
+
+      socket.emitMessage(
+        '{"jsonrpc":"2.0","id":"b","result":{"params":{"state":"REGED"}}}',
+      );
+      await pumpEventQueue();
+
+      gate.complete();
+      await pumpEventQueue();
+
+      expect(
+        socket.connectCount,
+        1,
+        reason: 'a recovered marker call must not fall back to a fresh login',
+      );
+      expect(call.recoveredCallId, 'call-1');
+      expect(await ReconnectTokenStore.getReconnectToken(), 'server-vsid');
+      expect(await ReconnectTokenStore.getActiveCallsRecoveryMarker(), isNull);
     });
   });
 }

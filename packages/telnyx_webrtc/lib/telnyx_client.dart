@@ -143,6 +143,21 @@ UserVariables _pushUserVariables({
   );
 }
 
+/// How the current connect/login attempt was classified (VSDK-1424).
+enum _ReattachSource {
+  /// Fresh login: no recovery signal at all.
+  fresh,
+
+  /// A live push answer: an explicit backend recovery signal.
+  pushAnswer,
+
+  /// An automatic recovery reconnect with a live in-memory call.
+  recoveryReconnect,
+
+  /// A cold start backed by a persisted recovery marker.
+  coldStartMarker,
+}
+
 /// Represents the main entry point for interacting with the Telnyx RTC SDK.
 ///
 /// This class manages the WebSocket connection to the Telnyx backend, handles
@@ -204,6 +219,17 @@ class TelnyxClient {
   /// voice_sdk_id); an explicit connectWith* call by the app starts a fresh
   /// session instead (VSDK-1197).
   bool _reattachRecovery = false;
+
+  /// Whether the in-flight login was classified as a cold-start reattach
+  /// (VSDK-1424). Armed by the connect URL builder and the login helpers,
+  /// consumed once at REGED: an explicitly-empty `reattached_sessions`, or no
+  /// recovered marker call after the grace window, triggers the fresh-login
+  /// fallback so a stale identity cannot re-anchor the session cross-region.
+  bool _reattachColdStartLogin = false;
+
+  /// Whether the most recent pending-reattach correlation recovered at least
+  /// one marker call (VSDK-1424 empty-resume check).
+  bool _lastReattachRecoveredCall = false;
   bool _debug = false;
 
   // Stores the last known connectivity result to detect actual changes.
@@ -900,10 +926,10 @@ class TelnyxClient {
     }
   }
 
-  /// Whether the current connect is a real reattach of an existing session
-  /// (push answer, automatic recovery reconnect with something live to
-  /// recover, or a cold start backed by a persisted recovery marker) rather
-  /// than a fresh login (VSDK-1197).
+  /// How the current connect is being classified (VSDK-1424): a real
+  /// reattach of an existing session (push answer, automatic recovery
+  /// reconnect with something live to recover, or a cold start backed by a
+  /// persisted recovery marker) or a fresh login.
   ///
   /// Reattachment requires an explicit recovery signal — a live push answer
   /// or the automatic recovery reconnect flag — plus valid recoverable
@@ -911,22 +937,42 @@ class TelnyxClient {
   /// Freshness of the persisted identity only bounds the recovery window; a
   /// timestamp written by every successful REGED is never, on its own,
   /// evidence of a session to reattach (PR #355 review).
-  Future<bool> _isReattachConnect() async {
+  ///
+  /// The cold-start marker path additionally requires the marker to carry the
+  /// same session the persisted reconnect identity belongs to: a marker whose
+  /// session id belongs to a different (foreign/cross-instance) session must
+  /// not carry `attach_call` + `voice_sdk_id` (VSDK-1424).
+  Future<_ReattachSource> _classifyReattachConnect() async {
     // A live push answer is an explicit recovery signal on its own.
-    if (_isCallFromPush) return true;
+    if (_isCallFromPush) return _ReattachSource.pushAnswer;
     // An automatic recovery reconnect reattaches only when a call is live
     // in memory (VSDK-1197 review: freshness alone is not intent).
-    if (_reattachRecovery && calls.isNotEmpty) return true;
+    if (_reattachRecovery && calls.isNotEmpty) {
+      return _ReattachSource.recoveryReconnect;
+    }
     try {
       // Cold start / explicit connect: reattach only when a persisted
       // recovery marker shows live calls to restore.
       final marker = await ReconnectTokenStore.getActiveCallsRecoveryMarker();
-      if (marker == null || marker.calls.isEmpty) return false;
+      if (marker == null || marker.calls.isEmpty) return _ReattachSource.fresh;
+      // VSDK-1424: session coherence — both the marker and the persisted
+      // reconnect identity are written from the same per-instance `sessid`,
+      // so a single-instance cold start always matches. A mismatch means the
+      // marker belongs to another session and must not drive identity carry.
+      final persistedSessionId =
+          await ReconnectTokenStore.getReconnectSessionId();
+      if (persistedSessionId != null &&
+          marker.sessionId.isNotEmpty &&
+          marker.sessionId != persistedSessionId) {
+        return _ReattachSource.fresh;
+      }
       // Freshness only bounds the recovery window (VSDK-1197).
-      return await ReconnectTokenStore.isReconnectSessionIdFresh();
+      return await ReconnectTokenStore.isReconnectSessionIdFresh()
+          ? _ReattachSource.coldStartMarker
+          : _ReattachSource.fresh;
     } catch (e) {
       GlobalLogger().w('Failed to check reconnect recovery evidence: $e');
-      return false;
+      return _ReattachSource.fresh;
     }
   }
 
@@ -1071,11 +1117,13 @@ class TelnyxClient {
     final marker = _pendingReattach;
     if (marker == null) return;
     _pendingReattach = null;
+    _lastReattachRecoveredCall = false;
 
     for (final stored in marker.calls) {
       final reestablished = calls[stored.id];
       if (reestablished != null) {
         reestablished.recoveredCallId = stored.id;
+        _lastReattachRecoveredCall = true;
       } else {
         emitStructuredErrorCode(
           TelnyxErrorCodes.sessionNotReattached,
@@ -1096,6 +1144,87 @@ class TelnyxClient {
   /// Test/inspection seam for [_attemptPendingReattach].
   @visibleForTesting
   Future<void> attemptPendingReattachForTest() => _attemptPendingReattach();
+
+  /// Test seam: when set, the empty-resume grace window resolves through
+  /// this future instead of the production timer (mirrors
+  /// [recoveryClearGate], VSDK-1424).
+  @visibleForTesting
+  Future<void>? reattachGraceGate;
+
+  /// Production grace window after a reattach-classified cold-start login:
+  /// the backend gets this long to re-establish the marker calls before the
+  /// login is treated as an empty resume (VSDK-1424).
+  static const Duration _reattachEmptyResumeGrace = Duration(seconds: 5);
+
+  /// Empty-resume grace check (VSDK-1424): wait for the grace window (or its
+  /// test gate), then fall back to a fresh login if no marker call was
+  /// recovered by the REGED correlation.
+  Future<void> _runEmptyResumeGraceCheck(int connectionGeneration) async {
+    final gate = reattachGraceGate;
+    if (gate != null) {
+      try {
+        await gate;
+      } catch (e) {
+        GlobalLogger().w('Reattach grace gate failed: $e');
+        return;
+      }
+      reattachGraceGate = null;
+    } else {
+      await Future<void>.delayed(_reattachEmptyResumeGrace);
+    }
+    if (!_isActiveConnectionGeneration(connectionGeneration)) return;
+    if (_lastReattachRecoveredCall) return;
+    await _fallbackToFreshLoginAfterEmptyResume(connectionGeneration);
+  }
+
+  /// Empty-resume fallback (VSDK-1424): a reattach-classified cold-start
+  /// login the backend answered without re-establishing anything must not
+  /// keep `attach_call` + `voice_sdk_id` attached. Clear the persisted
+  /// reconnect identity and recovery marker, then reconnect through the
+  /// standard fresh path so the configured region decides the anchor.
+  ///
+  /// Generation-guarded and single-shot per login: the fresh classification
+  /// after the identity clear makes the next login a normal fresh connect.
+  Future<void> _fallbackToFreshLoginAfterEmptyResume(
+    int connectionGeneration,
+  ) async {
+    if (!_isActiveConnectionGeneration(connectionGeneration)) return;
+    _reattachColdStartLogin = false;
+    _lastReattachRecoveredCall = false;
+    GlobalLogger().i(
+      'Empty resume after reattach-classified login (VSDK-1424): '
+      'clearing the stale reconnect identity and reconnecting fresh so the '
+      'configured region decides the anchor',
+    );
+    try {
+      await ReconnectTokenStore.clearAll();
+    } catch (e) {
+      GlobalLogger().w('Failed to clear recovery data on empty resume: $e');
+    }
+    _pushMetaData = null;
+    if (!_isActiveConnectionGeneration(connectionGeneration)) return;
+    // Prefer the authenticated stored config; fall back to the config the
+    // last connectWith* carried (set before the socket even opens, so an
+    // early REGED can still fall back to a clean fresh login).
+    final CredentialConfig? credentialConfig = _storedCredentialConfig ??
+        (_currentConfig is CredentialConfig
+            ? _currentConfig as CredentialConfig
+            : null);
+    final TokenConfig? tokenConfig = _storedTokenConfig ??
+        (_currentConfig is TokenConfig ? _currentConfig as TokenConfig : null);
+    if (credentialConfig != null) {
+      connectWithCredential(credentialConfig);
+    } else if (tokenConfig != null) {
+      connectWithToken(tokenConfig);
+    } else {
+      // Nothing to reconnect with; the identity is already cleared, so the
+      // next explicit connect starts clean.
+      GlobalLogger().w(
+        'No stored login config for the empty-resume fresh reconnect '
+        '(VSDK-1424)',
+      );
+    }
+  }
 
   /// Clear all persisted recovery data. Called on explicit user
   /// disconnect/logout only — never from internal network recovery.
@@ -2138,9 +2267,14 @@ class TelnyxClient {
     // reports (VSDK-1319 review).
     unawaited(() async {
       await _dropReconnectIdentityIfRegionChanged(tokenConfig);
-      final String? resolvedVoiceSdkId = await _isReattachConnect()
+      final _ReattachSource reattachSource = await _classifyReattachConnect();
+      final String? resolvedVoiceSdkId = reattachSource != _ReattachSource.fresh
           ? (_pushMetaData?.voiceSdkId ?? await _resolveReconnectVoiceSdkId())
           : null;
+      // VSDK-1424: arm the empty-resume fallback for this login when the
+      // connect classified as a cold-start reattach.
+      _reattachColdStartLogin =
+          reattachSource == _ReattachSource.coldStartMarker;
       if (!_isActiveConnectionGeneration(connectionGeneration)) return;
       try {
         final hostAddress = _buildHostAddress(
@@ -2203,9 +2337,14 @@ class TelnyxClient {
     // reports (VSDK-1319 review).
     unawaited(() async {
       await _dropReconnectIdentityIfRegionChanged(credentialConfig);
-      final String? resolvedVoiceSdkId = await _isReattachConnect()
+      final _ReattachSource reattachSource = await _classifyReattachConnect();
+      final String? resolvedVoiceSdkId = reattachSource != _ReattachSource.fresh
           ? (_pushMetaData?.voiceSdkId ?? await _resolveReconnectVoiceSdkId())
           : null;
+      // VSDK-1424: arm the empty-resume fallback for this login when the
+      // connect classified as a cold-start reattach.
+      _reattachColdStartLogin =
+          reattachSource == _ReattachSource.coldStartMarker;
       if (!_isActiveConnectionGeneration(connectionGeneration)) return;
       try {
         final hostAddress = _buildHostAddress(
@@ -2509,7 +2648,11 @@ class TelnyxClient {
       // replay stale credentials).
       return;
     }
-    final bool reattach = await _isReattachConnect();
+    final _ReattachSource reattachSource = await _classifyReattachConnect();
+    final bool reattach = reattachSource != _ReattachSource.fresh;
+    // VSDK-1424: arm the empty-resume fallback for this login when it
+    // classified as a cold-start reattach.
+    _reattachColdStartLogin = reattachSource == _ReattachSource.coldStartMarker;
     if (!_isActiveConnectionGeneration(connectionGeneration)) {
       return;
     }
@@ -2654,7 +2797,11 @@ class TelnyxClient {
       // replay stale credentials).
       return;
     }
-    final bool reattach = await _isReattachConnect();
+    final _ReattachSource reattachSource = await _classifyReattachConnect();
+    final bool reattach = reattachSource != _ReattachSource.fresh;
+    // VSDK-1424: arm the empty-resume fallback for this login when it
+    // classified as a cold-start reattach.
+    _reattachColdStartLogin = reattachSource == _ReattachSource.coldStartMarker;
     if (!_isActiveConnectionGeneration(connectionGeneration)) {
       return;
     }
@@ -3335,6 +3482,7 @@ class TelnyxClient {
     // (VSDK-1197, PR #355 review).
     _isCallFromPush = false;
     _reattachRecovery = false;
+    _reattachColdStartLogin = false;
     _pushMetaData = null;
     clearPushMetaData();
     GlobalLogger().i('disconnect()');
@@ -3375,6 +3523,7 @@ class TelnyxClient {
     // (VSDK-1197, PR #355 review).
     _isCallFromPush = false;
     _reattachRecovery = false;
+    _reattachColdStartLogin = false;
     _pushMetaData = null;
     clearPushMetaData();
     GlobalLogger().i('disconnect()');
@@ -3415,6 +3564,7 @@ class TelnyxClient {
     // starts clean (VSDK-1197, PR #355 review).
     _isCallFromPush = false;
     _reattachRecovery = false;
+    _reattachColdStartLogin = false;
     _pushMetaData = null;
     clearPushMetaData();
     _registered = false;
@@ -3765,7 +3915,38 @@ class TelnyxClient {
                           voiceSdkIdOverride: registeredVoiceSdkId,
                         ),
                       );
-                      unawaited(_attemptPendingReattach());
+                      final bool coldStartReattach = _reattachColdStartLogin;
+                      _reattachColdStartLogin = false;
+                      // The REGED is being processed on the active
+                      // connection generation (enforced by the socket
+                      // message handler), so the current generation is the
+                      // one this registration belongs to.
+                      final int reattachGeneration = _connectionGeneration;
+                      final List<dynamic>? reattachedSessions = stateMessage
+                          .resultParams?.stateParams?.reattachedSessions;
+                      if (coldStartReattach &&
+                          reattachedSessions != null &&
+                          reattachedSessions.isEmpty) {
+                        // Explicit empty resume (VSDK-1424): the registration
+                        // re-established nothing, so the stale identity must
+                        // not keep anchoring the session cross-region. Fall
+                        // back to a clean fresh login.
+                        unawaited(
+                          _fallbackToFreshLoginAfterEmptyResume(
+                            reattachGeneration,
+                          ),
+                        );
+                      } else {
+                        unawaited(_attemptPendingReattach());
+                        if (coldStartReattach) {
+                          // Give the backend a short grace window to
+                          // re-establish the marker calls; if none arrived,
+                          // treat the resume as empty (VSDK-1424).
+                          unawaited(
+                            _runEmptyResumeGraceCheck(reattachGeneration),
+                          );
+                        }
+                      }
                     }
                     break;
                   }
