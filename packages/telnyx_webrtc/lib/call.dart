@@ -178,7 +178,11 @@ class Call {
   Future<void> _finishV2(String id, CallState terminal) =>
       _v2EndFuture ??= () async {
         final binding = callReportV2Binding;
-        if (binding == null || !binding.beginEnd()) return;
+        if (binding == null) return;
+        // The JS `destroy` state closes the call_state sequence before the
+        // terminal fact; it must precede the ending capture below.
+        if (!binding.destroy()) return;
+        if (!binding.beginEnd()) return;
         final lastState = callState;
         final timestamp = DateTime.now().toUtc().toIso8601String();
         final durationMs = peerConnection?.existingCallDurationMs ?? 0;
@@ -203,7 +207,7 @@ class Call {
         // JS-vocabulary hangup initiator: null means the SDK lost the session.
         final initiator = switch (reason) {
           'local_hangup' => 'app:hangup',
-          'remote_hangup' => 'remote:bye',
+          'remote_hangup' => 'remote:telnyx_rtc.bye',
           'failed' => 'sdk:error',
           _ => exhausted ? 'sdk:reconnection-timeout' : null,
         };
@@ -215,6 +219,7 @@ class Call {
         binding.ended(
           reason: reason,
           lastState: lastState,
+          lastStateWire: binding.lastNonTerminalWireStateName,
           answered: answered,
           durationMs: durationMs,
           termination: termination,

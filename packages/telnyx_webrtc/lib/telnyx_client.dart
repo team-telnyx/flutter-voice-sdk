@@ -4288,6 +4288,9 @@ class TelnyxClient {
     } //play ringback tone
     inviteCall.playAudio(_ringBackpath);
     inviteCall.callHandler.changeState(CallState.newCall);
+    // JS parity: the call is `requesting` from the moment the invite is
+    // sent (the state itself is not part of the public state machine).
+    inviteCall.callReportV2Binding?.wireState(V2CallState.requesting);
 
     // Register the outbound call with CallManager and set as current.
     callManager
@@ -5811,6 +5814,20 @@ class TelnyxClient {
                     GlobalLogger(
                       onReport: callReportV2Owner.consoleLog,
                     ).i('Not an updateMedia response');
+                    // JS parity: the gateway's answer to the invite moves the
+                    // call to `trying` (BaseCall invite reply → State.Trying).
+                    // A pre-answer attach reply is not re-reported as trying.
+                    final replyCallId = resultMap['callID'];
+                    if (replyCallId is String) {
+                      final call = calls[replyCallId];
+                      if (call != null &&
+                          !call.isReconnection &&
+                          (call.callState == CallState.newCall ||
+                              call.callState == CallState.connecting)) {
+                        call.callReportV2Binding
+                            ?.wireState(V2CallState.trying);
+                      }
+                    }
                   }
                 }
               } catch (e) {

@@ -71,11 +71,20 @@ final class CallReportV2Call {
   /// classification for unanswered endpoints (rejected/cancelled) depends on it.
   final bool outbound;
   bool _answered = false;
+  V2CallState _lastNonTerminalWireState = V2CallState.newCall;
   final Completer<String?> _handle = Completer<String?>();
   bool _valid = true, _ending = false, _ended = false;
   int _peer = 0;
   bool get valid => _valid && !_ended && owner.enabled;
   bool get acceptingState => valid && !_ending;
+
+  /// The last non-terminal wire state this lease reported — the value frozen
+  /// into `call_ended.last_state` like the JS SDK freezes its last state.
+  V2CallState get lastNonTerminalWireState => _lastNonTerminalWireState;
+
+  /// Wire name of [lastNonTerminalWireState], resolved here so hosts keep
+  /// working with their own state enums.
+  String get lastNonTerminalWireStateName => _lastNonTerminalWireState.wireName;
   void _reject() {
     _valid = false;
     if (!_handle.isCompleted) _handle.complete(null);
@@ -143,11 +152,34 @@ final class CallReportV2Call {
 
   void state(CallState state) {
     if (state == CallState.active) _answered = true;
+    final wireState = CallReportV2Owner.mapState(state);
+    // `call_ended` freezes the last non-terminal state like JS; the terminal
+    // state facts (hangup) do not move it.
+    if (wireState != V2CallState.hangup) _lastNonTerminalWireState = wireState;
     if (valid && !_ending)
       _fact(
-        (handle) =>
-            TelnyxV2Fact.callState(handle, CallReportV2Owner.mapState(state)),
+        (handle) => TelnyxV2Fact.callState(handle, wireState),
       );
+  }
+
+  /// One JS-vocabulary call_state fact for states the SDK's own
+  /// [CallState] enum does not model (`requesting` when the invite is sent,
+  /// `trying` when the gateway answers the invite) or that are emitted after
+  /// the host state already moved on (`destroy`, part of the JS call_state
+  /// sequence before `call_ended`).
+  void wireState(V2CallState state) {
+    if (state != V2CallState.destroy) _lastNonTerminalWireState = state;
+    if (!valid || _ending) return;
+    _fact((handle) => TelnyxV2Fact.callState(handle, state));
+  }
+
+  /// Marks the report's call_state sequence finished with the JS `destroy`
+  /// state, emitted just before the terminal `call_ended` fact. Returns false
+  /// when the lease is no longer accepting facts.
+  bool destroy() {
+    if (!valid || _ending) return false;
+    _fact((handle) => TelnyxV2Fact.callState(handle, V2CallState.destroy));
+    return true;
   }
 
   bool beginEnd() {
@@ -181,6 +213,7 @@ final class CallReportV2Call {
     CallTerminationReason? termination,
     String? initiator,
     String? timestamp,
+    String? lastStateWire,
   }) {
     if (!valid) return;
     _ended = true;
@@ -198,7 +231,8 @@ final class CallReportV2Call {
             answered: answered,
             outbound: outbound,
           ).wireName,
-          lastState: CallReportV2Owner.mapState(lastState).wireName,
+          lastState: lastStateWire ??
+              CallReportV2Owner.mapState(lastState).wireName,
           answered: answered,
           durationMs: durationMs,
           cause: termination?.cause,
@@ -1024,12 +1058,14 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         _ => _classifyRemote(termination),
       };
 
-  /// Remote classifications mirror JS: `busy` for USER_BUSY/486/600,
-  /// `no_answer` for the Q.850 no-answer causes and 480/408, `rejected` for
-  /// CALL_REJECTED/603, and `remote_hangup` as the remaining fallback.
+  /// Remote classifications mirror the JS `mapEndReason` generic pre-answer
+  /// rule: `busy` for USER_BUSY/CALL_REJECTED_BUSY/486/600, `no_answer` for
+  /// the no-answer causes and 480/408, and `remote_hangup` for everything
+  /// else — never `failed`, never `rejected`.
   static const List<String> _noAnswerCauseNames = [
     'NO_ANSWER',
     'NO_USER_RESPONSE',
+    'ORIGINATOR_CANCEL_TIMEOUT',
     'USER_ALERTING_NO_ANSWER',
   ];
 
@@ -1038,6 +1074,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     final causeCode = termination?.causeCode;
     final sipCode = termination?.sipCode;
     if (cause == 'USER_BUSY' ||
+        cause == 'CALL_REJECTED_BUSY' ||
         causeCode == 17 ||
         sipCode == 486 ||
         sipCode == 600) {
@@ -1049,9 +1086,6 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         sipCode == 480 ||
         sipCode == 408) {
       return V2CallEndReason.noAnswer;
-    }
-    if (cause == 'CALL_REJECTED' || causeCode == 21 || sipCode == 603) {
-      return V2CallEndReason.rejected;
     }
     return V2CallEndReason.remoteHangup;
   }

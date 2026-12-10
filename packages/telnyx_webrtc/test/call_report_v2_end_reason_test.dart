@@ -115,11 +115,23 @@ void main() {
     }
   });
 
+  test('remote CALL_REJECTED_BUSY maps to busy', () {
+    expect(
+      classify(termination: cause('CALL_REJECTED_BUSY', code: 17)),
+      V2CallEndReason.busy,
+    );
+    expect(
+      classify(termination: cause('CALL_REJECTED_BUSY', sip: 486)),
+      V2CallEndReason.busy,
+    );
+  });
+
   test('remote no-answer causes map to no_answer', () {
     for (final termination in [
       cause('NO_ANSWER'),
       cause('NO_USER_RESPONSE', code: 18),
       cause('USER_ALERTING_NO_ANSWER', code: 19),
+      cause('ORIGINATOR_CANCEL_TIMEOUT', code: 487, sip: 408),
       cause('NO_USER_RESPONSE', sip: 480),
       cause('NO_USER_RESPONSE', sip: 408),
     ]) {
@@ -131,14 +143,14 @@ void main() {
     }
   });
 
-  test('remote CALL_REJECTED and 603 map to rejected', () {
+  test('remote CALL_REJECTED and 603 stay remote_hangup like JS', () {
     expect(
       classify(termination: cause('CALL_REJECTED', code: 21)),
-      V2CallEndReason.rejected,
+      V2CallEndReason.remoteHangup,
     );
     expect(
       classify(termination: cause('CALL_REJECTED', sip: 603)),
-      V2CallEndReason.rejected,
+      V2CallEndReason.remoteHangup,
     );
   });
 
@@ -216,7 +228,7 @@ void main() {
         code: 17,
         sip: 486,
       ),
-      initiator: 'remote:bye',
+      initiator: 'remote:telnyx_rtc.bye',
     );
     await owner.capturedFrames();
     final facts = nativeCalls
@@ -229,7 +241,7 @@ void main() {
     expect(facts.single['cause'], 'USER_BUSY');
     expect(facts.single['cause_code'], 17);
     expect(facts.single['sip_code'], 486);
-    expect(facts.single['initiator'], 'remote:bye');
+    expect(facts.single['initiator'], 'remote:telnyx_rtc.bye');
     owner.shutdown();
     await owner.capturedFrames();
   });
