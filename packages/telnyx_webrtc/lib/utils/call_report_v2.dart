@@ -234,8 +234,8 @@ final class CallReportV2Call {
             answered: answered,
             outbound: outbound,
           ).wireName,
-          lastState: lastStateWire ??
-              CallReportV2Owner.mapState(lastState).wireName,
+          lastState:
+              lastStateWire ?? CallReportV2Owner.mapState(lastState).wireName,
           answered: answered,
           durationMs: durationMs,
           cause: termination?.cause,
@@ -309,8 +309,7 @@ final class CallReportV2MediaTracker {
     }
     final changed = <String>[
       if (groupChanged('codec_in') || groupChanged('codec_out')) 'codec',
-      if (groupChanged('local_candidate') ||
-          groupChanged('remote_candidate'))
+      if (groupChanged('local_candidate') || groupChanged('remote_candidate'))
         'candidate_pair',
       if (groupChanged('dtls_state')) 'dtls_state',
       if (groupChanged('sending')) 'sending',
@@ -349,7 +348,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     String sdkVersion,
     CallReportV2Options options, {
     String? signalingHost,
-  }) : _consoleMirroring = options.consoleMirroring,
+  })  : _consoleMirroring = options.consoleMirroring,
         _loginType = options.initialLoginType.wireName,
         _nativeClientKey = options.nativeClientKey,
         _sdkVersion = sdkVersion,
@@ -405,10 +404,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   /// other host reports `production`.
   static String environmentForSignalingHost(String? host) {
     final address = host ?? DefaultConfig.telnyxProdHostAddress;
-    final normalized = address
-        .replaceFirst(RegExp(r'^wss?://'), '')
-        .split(':')
-        .first;
+    final normalized =
+        address.replaceFirst(RegExp(r'^wss?://'), '').split(':').first;
     return normalized.contains(DefaultConfig.telnyxDevHostAddress)
         ? 'development'
         : 'production';
@@ -807,7 +804,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     // One delivery keeps one push id whichever key a report resolves it by:
     // an id already known for the call (adopted from a background receipt
     // that had no voice sdk id, say) wins over minting a new one.
-    final existing = _pushIds[key] ?? (callKey == null ? null : _pushIds[callKey]);
+    final existing =
+        _pushIds[key] ?? (callKey == null ? null : _pushIds[callKey]);
     final id = existing ?? const Uuid().v4();
     while (_pushIds.length >= 32) {
       _pushIds.remove(_pushIds.keys.first);
@@ -1134,7 +1132,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   /// temp client in a background isolate) can flush queued observations to
   /// the telemetry transport instead of having them rejected by an immediate
   /// [shutdown].
-  Future<void> flushShutdown({Duration maxWait = const Duration(seconds: 3)}) async {
+  Future<void> flushShutdown(
+      {Duration maxWait = const Duration(seconds: 3)}) async {
     await _waitForIdle(maxWait);
     shutdown();
   }

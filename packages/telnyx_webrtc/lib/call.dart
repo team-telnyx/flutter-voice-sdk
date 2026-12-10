@@ -156,7 +156,9 @@ class Call {
   /// does not dangle. Never sends a BYE: the invite was never accepted (or
   /// never sent), so there is no session to end remotely.
   void failLocallyForMediaSetupError() {
-    if (callState.isDone || callState.isDropped || callState == CallState.error) {
+    if (callState.isDone ||
+        callState.isDropped ||
+        callState == CallState.error) {
       return;
     }
     try {
@@ -192,12 +194,11 @@ class Call {
         // like the JS SDK, when it ends while still recovering.
         final exhausted = _v2RecoveryExhausted;
         final recovering = _v2Recovering || terminal == CallState.dropped;
-        final reason =
-            recovering || exhausted || terminal == CallState.dropped
-                ? 'network_lost'
-                : terminal == CallState.error
-                    ? 'failed'
-                    : _v2EndReason;
+        final reason = recovering || exhausted || terminal == CallState.dropped
+            ? 'network_lost'
+            : terminal == CallState.error
+                ? 'failed'
+                : _v2EndReason;
         final termination = exhausted
             ? const CallTerminationReason(
                 cause: 'RECOVERY_ON_TIMER_EXPIRE',
@@ -322,8 +323,7 @@ class Call {
         (value == null || value.isEmpty) ? null : value;
     String? startedName(String? value) =>
         (value == null || value.isEmpty) ? null : value;
-    final headers =
-        (outbound ? customHeaders : reportingCustomHeaders).keys;
+    final headers = (outbound ? customHeaders : reportingCustomHeaders).keys;
     callReportV2Binding = _txClient.callReportV2Owner.beginCall(
       value,
       outbound: outbound,
@@ -345,8 +345,7 @@ class Call {
           .whereType<String>()
           .where((name) => name.isNotEmpty)
           .toList(),
-      customHeaderNames:
-          headers.where((name) => name.isNotEmpty).toList(),
+      customHeaderNames: headers.where((name) => name.isNotEmpty).toList(),
     );
   }
 
@@ -559,18 +558,18 @@ class Call {
     final (causeCode, causeName) = switch (callState) {
       // When Active or Connecting, use NORMAL_CLEARING
       CallState.active => (
-        CauseCode.NORMAL_CLEARING.value,
-        CauseCode.NORMAL_CLEARING.name,
-      ),
+          CauseCode.NORMAL_CLEARING.value,
+          CauseCode.NORMAL_CLEARING.name,
+        ),
       CallState.connecting => (
-        CauseCode.NORMAL_CLEARING.value,
-        CauseCode.NORMAL_CLEARING.name,
-      ),
+          CauseCode.NORMAL_CLEARING.value,
+          CauseCode.NORMAL_CLEARING.name,
+        ),
       // When Ringing (i.e. Rejecting an incoming call), use USER_BUSY
       CallState.ringing => (
-        CauseCode.USER_BUSY.value,
-        CauseCode.USER_BUSY.name,
-      ),
+          CauseCode.USER_BUSY.value,
+          CauseCode.USER_BUSY.name,
+        ),
       // Default to NORMAL_CLEARING for other states
       _ => (CauseCode.NORMAL_CLEARING.value, CauseCode.NORMAL_CLEARING.name),
     };
@@ -664,31 +663,29 @@ class Call {
     // Determine direction based on whether we have a destination number
     // If sessionDestinationNumber is set, it's an outbound call
     // If sessionCallerNumber is set but not destination, it's likely inbound
-    final direction = sessionDestinationNumber.isNotEmpty
-        ? 'outbound'
-        : 'inbound';
+    final direction =
+        sessionDestinationNumber.isNotEmpty ? 'outbound' : 'inbound';
 
     // Post call report (don't block call cleanup on network issues)
     unawaited(
       peerConnection!
           .postCallReport(
-            callId: callId!,
-            direction: direction,
-            destinationNumber: sessionDestinationNumber.isNotEmpty
-                ? sessionDestinationNumber
-                : null,
-            callerNumber: sessionCallerNumber.isNotEmpty
-                ? sessionCallerNumber
-                : null,
-            state: callState.toString().split('.').last,
-            telnyxSessionId: telnyxSessionId,
-            telnyxLegId: telnyxLegId,
-          )
+        callId: callId!,
+        direction: direction,
+        destinationNumber: sessionDestinationNumber.isNotEmpty
+            ? sessionDestinationNumber
+            : null,
+        callerNumber:
+            sessionCallerNumber.isNotEmpty ? sessionCallerNumber : null,
+        state: callState.toString().split('.').last,
+        telnyxSessionId: telnyxSessionId,
+        telnyxLegId: telnyxLegId,
+      )
           .catchError((error) {
-            GlobalLogger(
-              onReport: _txClient.callReportV2Owner.consoleLog,
-            ).e('Failed to post call report: $error');
-          }),
+        GlobalLogger(
+          onReport: _txClient.callReportV2Owner.consoleLog,
+        ).e('Failed to post call report: $error');
+      }),
     );
   }
 
@@ -1138,7 +1135,7 @@ abstract class AudioPlayback {
 class JustAudioPlayback implements AudioPlayback {
   /// Creates a playback adapter.
   JustAudioPlayback({AudioPlayer? audioPlayer})
-    : _audioPlayer = audioPlayer ?? AudioPlayer();
+      : _audioPlayer = audioPlayer ?? AudioPlayer();
 
   final AudioPlayer _audioPlayer;
 
@@ -1163,7 +1160,7 @@ class JustAudioPlayback implements AudioPlayback {
 class AudioService {
   /// Creates an audio service.
   AudioService({AudioPlaybackFactory? playbackFactory})
-    : _playbackFactory = playbackFactory ?? (() => JustAudioPlayback()) {
+      : _playbackFactory = playbackFactory ?? (() => JustAudioPlayback()) {
     _playback = _playbackFactory();
   }
 

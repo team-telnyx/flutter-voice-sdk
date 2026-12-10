@@ -136,7 +136,8 @@ void main() {
         .where((call) => call.method == 'submit')
         .expand((call) => (call.arguments as Map)['facts'] as List)
         .cast<Map>();
-    expect(ends.where((fact) => fact['type'] == 'callEndedWithCause').length, 1);
+    expect(
+        ends.where((fact) => fact['type'] == 'callEndedWithCause').length, 1);
     expect(ends.where((fact) => fact['type'] == 'callStarted').length, 1);
     client.dispose();
     await client.callReportV2Owner.capturedFrames();
@@ -515,21 +516,31 @@ void main() {
     owner.shutdown();
     await owner.capturedFrames();
   });
-  test('existing latency measurements forward through actual client call binding', () async {
-    final client = _ConnectedClient(const CallReportV2Options(captureOnly: true));
+  test(
+      'existing latency measurements forward through actual client call binding',
+      () async {
+    final client =
+        _ConnectedClient(const CallReportV2Options(captureOnly: true));
     final handler = CallHandler((_) {}, null);
-    final call = Call(client.txSocket, client, 'session', '', '', handler, () {}, false)..callId = 'timed';
+    final call =
+        Call(client.txSocket, client, 'session', '', '', handler, () {}, false)
+          ..callId = 'timed';
     handler.call = call;
     client.calls['timed'] = call;
     client.latencyTracker.startCallTracking('timed');
     client.latencyTracker.markCallMilestone('timed', 'peer_connection_created');
     client.latencyTracker.markCallMilestone('timed', 'ice_gathering_started');
     await client.callReportV2Owner.capturedFrames();
-    final facts = nativeCalls.where((c) => c.method == 'submit').expand((c) => (c.arguments as Map)['facts'] as List).cast<Map>();
+    final facts = nativeCalls
+        .where((c) => c.method == 'submit')
+        .expand((c) => (c.arguments as Map)['facts'] as List)
+        .cast<Map>();
     final timings = facts.where((f) => f['type'] == 'callTiming');
-    expect(timings.map((f) => f['field']), ['peer_created_ms', 'ice_gathering_started_ms']);
+    expect(timings.map((f) => f['field']),
+        ['peer_created_ms', 'ice_gathering_started_ms']);
     expect(timings.every((f) => (f['elapsedMs'] as num) >= 0), true);
-    client.dispose(); await client.callReportV2Owner.capturedFrames();
+    client.dispose();
+    await client.callReportV2Owner.capturedFrames();
   });
 
   test(
@@ -595,7 +606,8 @@ void main() {
         lastState: CallState.active,
         answered: true,
         durationMs: 1000);
-    final flush = owner.flushShutdown(maxWait: const Duration(milliseconds: 60));
+    final flush =
+        owner.flushShutdown(maxWait: const Duration(milliseconds: 60));
     await flush;
     // The owner is shut down (new facts are rejected) even though the drain
     // never got to run its queued operation.
@@ -637,5 +649,4 @@ void main() {
     owner.shutdown();
     await owner.capturedFrames();
   });
-
 }

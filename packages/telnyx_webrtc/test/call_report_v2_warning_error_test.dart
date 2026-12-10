@@ -163,7 +163,8 @@ void main() {
     client.dispose();
   });
 
-  test('session errors without a live call stay unreported (no call-less facts)',
+  test(
+      'session errors without a live call stay unreported (no call-less facts)',
       () async {
     final client = _ConnectedClient(
         const CallReportV2Options(captureOnly: true, sdkInstanceId: 'u2'));

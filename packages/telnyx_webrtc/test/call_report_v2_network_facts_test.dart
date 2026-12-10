@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:connectivity_plus/connectivity_plus.dart' show ConnectivityResult;
+import 'package:connectivity_plus/connectivity_plus.dart'
+    show ConnectivityResult;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -110,7 +111,8 @@ void main() {
         reason: facts().map((f) => f['type']).toList().toString());
     expect(networkFacts().map((f) => f['online']).toList(), [true, false, true],
         reason: facts().toString());
-    expect(networkFacts().map((f) => f['initial']).toList(), [true, false, false]);
+    expect(
+        networkFacts().map((f) => f['initial']).toList(), [true, false, false]);
     expect(networkFacts().map((f) => f['trigger']).toList(),
         ['initial', 'offline', 'online']);
   });

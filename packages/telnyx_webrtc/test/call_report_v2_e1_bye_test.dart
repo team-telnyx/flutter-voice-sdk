@@ -133,7 +133,8 @@ void main() {
     expect(stateFacts, ['new', 'requesting', 'trying', 'hangup', 'destroy'],
         reason: stateFacts.toString());
 
-    final ended = facts().where((f) => f['type'] == 'callEndedWithCause').single;
+    final ended =
+        facts().where((f) => f['type'] == 'callEndedWithCause').single;
     expect(ended['reason'], 'remote_hangup');
     expect(ended['answered'], isFalse);
     expect(ended['cause'], 'UNALLOCATED_NUMBER');

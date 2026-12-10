@@ -50,8 +50,8 @@ void main() {
         .setMockMethodCallHandler(channel, (call) async {
       nativeCalls.add(call);
       return switch (call.method) {
-        'configure' => (call.arguments as Map)['nativeClientKey'] ??
-            'native-owner',
+        'configure' =>
+          (call.arguments as Map)['nativeClientKey'] ?? 'native-owner',
         'beginCall' => 'native-call-lease',
         'capturedFrames' => <String>[],
         _ => null,
@@ -69,9 +69,8 @@ void main() {
       .expand((c) => (c.arguments as Map)['facts'] as List)
       .cast<Map>();
 
-  Iterable<Map> endedFacts() => facts()
-      .where((f) => f['type'] == 'callEndedWithCause')
-      .cast<Map>();
+  Iterable<Map> endedFacts() =>
+      facts().where((f) => f['type'] == 'callEndedWithCause').cast<Map>();
 
   Future<Map> serverClosedSocketFact({required bool networkLost}) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -245,8 +244,8 @@ void main() {
       client.endCallForMediaSetupError('gum-failed');
       call.failLocallyForMediaSetupError();
       await client.callReportV2Owner.capturedFrames();
-      expect(
-          facts().where((f) => f['type'] == 'callEndedWithCause'), hasLength(1));
+      expect(facts().where((f) => f['type'] == 'callEndedWithCause'),
+          hasLength(1));
     });
 
     test('the default code is 42003 MEDIA_GET_USER_MEDIA_FAILED', () async {

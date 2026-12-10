@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:connectivity_plus/connectivity_plus.dart' show ConnectivityResult;
+import 'package:connectivity_plus/connectivity_plus.dart'
+    show ConnectivityResult;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -97,8 +98,8 @@ void main() {
   Call liveCall(TelnyxClient client, String id) {
     client.gatewayState = GatewayState.reged;
     final handler = CallHandler((_) {}, null);
-    final call = Call(client.txSocket, client, 'session', '', '', handler, () {},
-        false);
+    final call =
+        Call(client.txSocket, client, 'session', '', '', handler, () {}, false);
     handler.call = call;
     call.callId = id;
     client.calls[id] = call;
@@ -158,8 +159,7 @@ void main() {
     expect(end['answered'], isTrue);
   });
 
-  test('ending a recovering call locally still reports network_lost',
-      () async {
+  test('ending a recovering call locally still reports network_lost', () async {
     final client = await connectedClient(reconnectionTimeout: 60000);
     addTearDown(client.dispose);
     final call = liveCall(client, 'local-hangup-during-drop');
