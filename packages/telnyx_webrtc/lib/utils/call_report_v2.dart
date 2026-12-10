@@ -882,6 +882,26 @@ final class CallReportV2Owner with WidgetsBindingObserver {
           byClient: byClient,
         ),
       );
+
+  /// One connectivity observation, mapped to the V2 `network_changed` event
+  /// like JS `networkSnapshot`: an offline transition (online -> offline/none)
+  /// and its recovery are emitted as their own facts, deduplicated by the
+  /// caller. The [trigger] names the transition (`initial`, `offline`,
+  /// `online`, `connection_change`) like the Android FIX4 capture.
+  void networkChanged({
+    required String networkType,
+    required bool online,
+    bool initial = false,
+    String? trigger,
+  }) =>
+      _submit(
+        TelnyxV2Fact.networkChanged(
+          networkType: networkType,
+          online: online,
+          initial: initial,
+          trigger: trigger,
+        ),
+      );
   void signalingFrame(Object? frame, {required bool outbound}) {
     if (frame is! String) return;
     // KMP's conservative batch bound allows six escaped bytes per input UTF-8 byte.

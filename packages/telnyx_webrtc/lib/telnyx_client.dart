@@ -273,6 +273,10 @@ class TelnyxClient {
 
   // Stores the last known connectivity result to detect actual changes.
   List<ConnectivityResult>? _previousConnectivityResult;
+  /// Last (type, online) pair reported to the V2 Call Report, so identical
+  /// connectivity results are not re-recorded (B2: the offline transition —
+  /// online -> offline/none — and its recovery are each emitted once).
+  (String, bool)? _previousNetworkFact;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   final ConnectivityChangesProvider _connectivityChanges;
   /// Live connectivity check used to classify socket closes as network-driven
@@ -2123,6 +2127,8 @@ class TelnyxClient {
         onReport: callReportV2Owner.consoleLog,
       ).i('Connectivity changed: ${connectivityResult.join(", ")}');
 
+      _submitNetworkFact(connectivityResult);
+
       // On the first emission, just store the initial state and do nothing.
       // This prevents treating the initial status report as a connectivity change.
       if (_previousConnectivityResult == null) {
@@ -2183,6 +2189,50 @@ class TelnyxClient {
     unawaited(subscription.cancel());
     _connectivitySubscription = null;
     _previousConnectivityResult = null;
+    _previousNetworkFact = null;
+  }
+
+  /// Maps a connectivity report to the single V2 `network_changed` fact it
+  /// represents and records the transition (B2): an offline report is
+  /// `network_type: none, online: false` and a recovery names its trigger, so
+  /// the offline transition is emitted like the online side. Deduplicated on
+  /// the (type, online) pair; the first observation is marked `initial`.
+  void _submitNetworkFact(List<ConnectivityResult> connectivityResult) {
+    final (type, online) = _networkFactFor(connectivityResult);
+    final previous = _previousNetworkFact;
+    if (previous == (type, online)) return;
+    _previousNetworkFact = (type, online);
+    final trigger = previous == null
+        ? 'initial'
+        : previous.$2 && !online
+            ? 'offline'
+            : !previous.$2 && online
+                ? 'online'
+                : 'connection_change';
+    callReportV2Owner.networkChanged(
+      networkType: type,
+      online: online,
+      initial: previous == null,
+      trigger: trigger,
+    );
+  }
+
+  /// Classifies a connectivity report as one (network_type, online) pair for
+  /// the V2 Call Report: none/offline, else the best available access type.
+  (String, bool) _networkFactFor(List<ConnectivityResult> connectivityResult) {
+    if (connectivityResult.contains(ConnectivityResult.none)) {
+      return ('none', false);
+    }
+    if (connectivityResult.contains(ConnectivityResult.wifi)) {
+      return ('wifi', true);
+    }
+    if (connectivityResult.contains(ConnectivityResult.mobile)) {
+      return ('cellular', true);
+    }
+    if (connectivityResult.contains(ConnectivityResult.ethernet)) {
+      return ('ethernet', true);
+    }
+    return ('unknown', true);
   }
 
   void _closeSocketSafely() {
