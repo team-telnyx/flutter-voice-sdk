@@ -75,4 +75,21 @@ void main() {
     expect(await TelnyxClient.clearPushMetaDataForCall('call-declined'), isTrue);
     expect(await TelnyxClient.getPushData(), isNull);
   });
+
+  test('a handoff written after the first read is still observed', () async {
+    // Cold start of the killed-app push flow: the main isolate reads the
+    // handoff while the FCM background isolate is still writing it, so the
+    // first read sees nothing. The next read must observe the handoff once
+    // it landed (getMetaData reloads SharedPreferences before reading, so
+    // an isolate-local cache cannot hide another isolate's write).
+    expect(await TelnyxClient.getPushData(), isNull);
+    TelnyxClient.setPushMetaData(
+      {'metadata': jsonEncode({'call_id': 'call-late'})},
+      isAnswer: true,
+    );
+    await _flushWrites();
+    final data = await TelnyxClient.getPushData();
+    expect(data?['call_id'], 'call-late');
+    expect(data?['isAnswer'], true);
+  });
 }

@@ -235,6 +235,49 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
+  // Set once a cold-start handoff is being processed so the retry loop (and
+  // the lifecycle-resumed consume) cannot process the same delivery twice.
+  bool _coldStartHandoffBeingProcessed = false;
+
+  Future<void> _consumeInitialPushDataWithRetry() async {
+    // Cold start from a killed app's notification: the FCM background isolate
+    // stores the accept intent (setPushMetaData, isAnswer: true) and the
+    // plugin registers the call while this engine is still booting, so the
+    // first getInitialPushData() can observe nothing. Poll briefly (Android;
+    // the iOS handler has no cold-start handoff); each successful read
+    // consumes the stored handoff exactly once.
+    final attempts = Platform.isAndroid ? 20 : 1;
+    for (var attempt = 0; attempt < attempts; attempt++) {
+      final data = await PlatformPushService.handler.getInitialPushData();
+      if (data != null) {
+        if (_coldStartHandoffBeingProcessed ||
+            txClientViewModel.callState == CallStateStatus.connectingToCall ||
+            txClientViewModel.callState == CallStateStatus.ongoingCall) {
+          logger.i(
+            '[_MyAppState] Push handoff already being processed, skipping.',
+          );
+          return;
+        }
+        _coldStartHandoffBeingProcessed = true;
+        final Map<dynamic, dynamic> mutablePayload = Map.from(data);
+        final answer = mutablePayload['isAnswer'] = true;
+        logger.i('[_MyAppState] Consuming cold-start push handoff.');
+        try {
+          await PlatformPushService.handler.processIncomingCallAction(
+            data,
+            isAnswer: answer,
+            isDecline: !answer,
+          );
+        } finally {
+          _coldStartHandoffBeingProcessed = false;
+        }
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    logger.i('[_MyAppState] No cold-start push handoff appeared.');
+  }
+
   @override
   void initState() {
     super.initState();
@@ -243,26 +286,11 @@ class _MyAppState extends State<MyApp> {
     // Platform-specific logic for handling initial push data when app starts.
     // For Android, this checks if the app was launched from a terminated state by a notification.
     // For iOS, this is less critical as CallKit events usually drive the flow after launch.
-    PlatformPushService.handler
-        .getInitialPushData()
-        .then((data) {
-          if (data != null) {
-            final Map<dynamic, dynamic> mutablePayload = Map.from(data);
-            final answer = mutablePayload['isAnswer'] = true;
-            PlatformPushService.handler.processIncomingCallAction(
-              data,
-              isAnswer: answer,
-              isDecline: !answer,
-            );
-          } else {
-            logger.i('[_MyAppState] Android: No initial push data found.');
-          }
-        })
-        .catchError((e) {
-          logger.e(
-            '[_MyAppState] Android: Error fetching initial push data: $e',
-          );
-        });
+    _consumeInitialPushDataWithRetry().catchError((e) {
+      logger.e(
+        '[_MyAppState] Error fetching initial push data: $e',
+      );
+    });
   }
 
   @override
