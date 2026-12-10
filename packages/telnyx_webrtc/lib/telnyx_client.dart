@@ -2753,11 +2753,20 @@ class TelnyxClient {
     final String jsonLoginMessage = jsonEncode(loginMessage);
     txSocket.send(jsonLoginMessage);
 
-    // Disconnect after sending the decline login message
-    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () {
+    // Disconnect after sending the decline login message. The decline is
+    // applied by the server from the login message itself, but the V2
+    // telemetry queue (push events, call_action decline, call_ended rejected,
+    // socket_closed) is drained asynchronously: disconnect() suspends the
+    // telemetry owner first and a subsequent shutdown rejects and clears
+    // whatever is still queued, so a bare disconnect 1 s after open drops the
+    // decline's terminal frames (W17-FL-PUSHDECLINE, call
+    // 892f7242-fbea-410d-a12f-18cc75714216: device seq 45-82 emitted, backend
+    // instance 77945a0d stopped at 41). Wait for a bounded flush, then go.
+    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () async {
       GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient._credentialLoginWithDecline: Disconnecting after decline login',
       );
+      await awaitCallReportV2Flush();
       disconnect();
     });
   }
@@ -2810,11 +2819,15 @@ class TelnyxClient {
     final String jsonLoginMessage = jsonEncode(loginMessage);
     txSocket.send(jsonLoginMessage);
 
-    // Disconnect after sending the decline login message
-    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () {
+    // Disconnect after sending the decline login message, after a bounded V2
+    // flush: same reasoning as _credentialLoginWithDecline — disconnect()
+    // suspends the telemetry owner and a shutdown rejects the still-queued
+    // decline's terminal frames, so the flush must complete first.
+    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () async {
       GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient._tokenLoginWithDecline: Disconnecting after decline login',
       );
+      await awaitCallReportV2Flush();
       disconnect();
     });
   }
