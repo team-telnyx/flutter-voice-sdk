@@ -810,59 +810,80 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       _submit(TelnyxV2Fact.consoleLog(level, message));
   }
 
+  /// Forwards one structured SDK error to the V2 `error` family with the
+  /// SDK's coded vocabulary. The fact is stamped with the owning call's own
+  /// native handle: the named call when it is live, otherwise the active
+  /// call (session errors raised while a call is active belong to that call's
+  /// report, like the JS SDK stamping the active call_id — B1/B2). Errors
+  /// without a live call are not reportable through the bridge: an empty
+  /// handle is rejected by the KMP contract, so they stay unreported.
+  void callError(
+    TelnyxError error, {
+    String? callId,
+  }) {
+    final call = _callForReport(callId);
+    if (call == null) return;
+    _submitAttributed(call, (handle) {
+      return TelnyxV2Fact.error(
+        handle,
+        name: error.name,
+        message: error.message,
+        code: error.code.toString(),
+        isFatal: error.fatal,
+      );
+    });
+  }
+
   /// Forwards one structured SDK warning to the V2 `call_warning` family
-  /// like JS `CallTelemetry.onWarning`. The observation is attributed to the
-  /// call's own lease when [callId] is live; warnings without a call are
+  /// like JS `CallTelemetry.onWarning`. The warning is stamped with the named
+  /// call's own handle when that call is live; warnings without a call are
   /// SDK-only and never fabricate attribution. Metric, value and threshold
   /// travel when the detector measured them.
   void callWarning(
     TelnyxWarning warning, {
     String? callId,
   }) {
-    if (callId == null || callId.isEmpty) return;
+    final call = callId == null || callId.isEmpty ? null : _calls[callId];
+    if (call == null) return;
     final context = warning.context;
     final metric = context?['metric'];
     final value = (context?['value'] as num?)?.toDouble();
     final threshold = (context?['threshold'] as num?)?.toDouble();
-    final fact = TelnyxV2Fact.callWarning(
-      '',
-      code: warning.code,
-      name: warning.name,
-      metric: metric is String && metric.isNotEmpty ? metric : null,
-      value: value,
-      threshold: threshold,
-      message: warning.message.isNotEmpty ? warning.message : null,
-    );
-    _enqueue((client) async {
-      final call = _calls[callId];
-      if (call == null || !call.valid) return;
-      final handle = await call._handle.future;
-      if (handle == null || !call.valid) return;
-      await client.submit([fact.atCallHandle(handle)]);
+    _submitAttributed(call, (handle) {
+      return TelnyxV2Fact.callWarning(
+        handle,
+        code: warning.code,
+        name: warning.name,
+        metric: metric is String && metric.isNotEmpty ? metric : null,
+        value: value,
+        threshold: threshold,
+        message: warning.message.isNotEmpty ? warning.message : null,
+      );
     });
   }
 
-  /// Forwards one structured SDK error to the V2 `error` family with the
-  /// SDK's coded vocabulary. The observation is attributed to the call's
-  /// own lease when [callId] is live.
-  void callError(
-    TelnyxError error, {
-    String? callId,
-  }) {
-    if (callId == null || callId.isEmpty) return;
-    final fact = TelnyxV2Fact.error(
-      '',
-      name: error.name,
-      message: error.message,
-      code: error.code.toString(),
-      isFatal: error.fatal,
-    );
+  /// Resolves the call a report observation belongs to: the named call when
+  /// one is given (live or not — stale attributions are rejected locally),
+  /// otherwise the most recently begun live call.
+  CallReportV2Call? _callForReport(String? callId) {
+    if (callId == null || callId.isEmpty) {
+      CallReportV2Call? latest;
+      for (final call in _calls.values) {
+        if (call.valid) latest = call;
+      }
+      return latest;
+    }
+    return _calls[callId];
+  }
+
+  void _submitAttributed(
+    CallReportV2Call call,
+    TelnyxV2Fact Function(String handle) make,
+  ) {
     _enqueue((client) async {
-      final call = _calls[callId];
-      if (call == null || !call.valid) return;
       final handle = await call._handle.future;
-      if (handle == null || !call.valid) return;
-      await client.submit([fact.atCallHandle(handle)]);
+      if (!call.valid || handle == null) return;
+      await client.submit([make(handle)]);
     });
   }
 

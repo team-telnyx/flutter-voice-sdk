@@ -93,6 +93,9 @@ void main() {
     expect(warnings.single['metric'], 'rtt_s');
     expect(warnings.single['value'], 0.6);
     expect(warnings.single['threshold'], 0.4);
+    // B1/B2: the fact is stamped with the call's own native handle.
+    expect(warnings.single['call_handle'], 'native-call-lease');
+    expect(warnings.single.containsKey('callHandle'), isFalse);
     client.dispose();
   });
 
@@ -132,6 +135,45 @@ void main() {
     expect(errors.single['name'], 'PEER_CLOSED_DURING_INIT');
     expect(errors.single['message'], 'peer closed while initializing');
     expect(errors.single['is_fatal'], isTrue);
+    // B1/B2: the fact is stamped with the call's own native handle.
+    expect(errors.single['call_handle'], 'native-call-lease');
+    expect(errors.single.containsKey('callHandle'), isFalse);
+    client.dispose();
+  });
+
+  test(
+      'session errors raised while a call is live are stamped with that call '
+      '(B1/B2 untokenized errors)', () async {
+    final client = _ConnectedClient(
+        const CallReportV2Options(captureOnly: true, sdkInstanceId: 'u'));
+    final socket = _Socket();
+    final handler = CallHandler((_) {}, null);
+    final call = Call(socket, client, 'session', '', '', handler, () {}, false);
+    handler.call = call;
+    call.callId = 'live-call';
+    client.emitStructuredErrorCode(
+      TelnyxErrorCodes.webSocketError,
+      message: 'signaling request ping timed out',
+    );
+    final errors =
+        (await facts()).where((f) => f['type'] == 'error').cast<Map>().toList();
+    expect(errors, hasLength(1));
+    expect(errors.single['call_handle'], 'native-call-lease');
+    expect(errors.single['message'], 'signaling request ping timed out');
+    client.dispose();
+  });
+
+  test('session errors without a live call stay unreported (no call-less facts)',
+      () async {
+    final client = _ConnectedClient(
+        const CallReportV2Options(captureOnly: true, sdkInstanceId: 'u2'));
+    client.emitStructuredErrorCode(
+      TelnyxErrorCodes.webSocketError,
+      message: 'socket gone',
+    );
+    final errors =
+        (await facts()).where((f) => f['type'] == 'error').cast<Map>().toList();
+    expect(errors, isEmpty);
     client.dispose();
   });
 }
