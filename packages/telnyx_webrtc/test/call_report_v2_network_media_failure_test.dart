@@ -171,6 +171,19 @@ void main() {
     expect(configured, isNonNegative, reason: methods.toString());
     expect(methods.indexOf('resume', configured), greaterThan(configured),
         reason: methods.toString());
+    // The declined pushed call is reported as an inbound call that ended
+    // rejected (CALL_REJECTED), after the transport configure.
+    expect(methods.indexOf('beginCall', configured), greaterThan(configured),
+        reason: methods.toString());
+    final ended =
+        facts().where((f) => f['type'] == 'callEndedWithCause').toList();
+    expect(ended, hasLength(1), reason: facts().toList().toString());
+    expect(ended.single['reason'], 'rejected');
+    expect(ended.single['cause'], 'CALL_REJECTED');
+    expect(ended.single['answered'], isFalse);
+    final action = facts()
+        .where((f) => f['type'] == 'callAction' && f['action'] == 'decline');
+    expect(action, hasLength(1));
     client.dispose();
     await client.callReportV2Owner.capturedFrames();
   });

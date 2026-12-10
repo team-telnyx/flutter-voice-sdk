@@ -2785,6 +2785,7 @@ class TelnyxClient {
     // decline, socket_closed) queue against a suspended sender and are
     // dropped by the post-decline disconnect (W22-FL-PUSHDECLINE).
     callReportV2Owner.configureSip(config.sipUser, config.sipPassword);
+    _reportPushDeclineEnded();
     final uuid = const Uuid().v4();
     final user = config.sipUser;
     final password = config.sipPassword;
@@ -2848,6 +2849,39 @@ class TelnyxClient {
     });
   }
 
+  /// Reports the pushed call that is being declined from the notification as
+  /// an inbound V2 call that ended `rejected` (CALL_REJECTED) before answer.
+  /// The decline-push path never creates a [Call], so without this the
+  /// callee leg has only push events: no callee call record on the backend
+  /// (direction "") and no `call_ended` (W22-FL-PUSHDECLINE, parity with
+  /// native Android/iOS). Queued after the login's transport configure, so it
+  /// is drained by the bounded flush before the decline disconnect.
+  void _reportPushDeclineEnded() {
+    final metadata = _pushMetaData;
+    final callId = metadata?.callId;
+    if (metadata == null || callId == null || callId.isEmpty) return;
+    final v2 = callReportV2Owner.beginCall(
+      callId,
+      outbound: false,
+      iceServersCount: 0,
+      customIceServers: false,
+      callerNumber: metadata.callerNumber,
+      callerName: metadata.callerName,
+    );
+    if (!v2.beginEnd()) return;
+    v2.ended(
+      reason: 'local_hangup',
+      lastState: CallState.ringing,
+      answered: false,
+      durationMs: 0,
+      termination: const CallTerminationReason(
+        cause: 'CALL_REJECTED',
+        causeCode: 21,
+      ),
+      initiator: 'push:decline',
+    );
+  }
+
   /// Internal method for token login with decline_push parameter
   void _tokenLoginWithDecline(TokenConfig config) {
     GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
@@ -2856,6 +2890,7 @@ class TelnyxClient {
     final uuid = const Uuid().v4();
     // See _credentialLoginWithDecline: resume the V2 telemetry transport.
     callReportV2Owner.configureToken(config.sipToken);
+    _reportPushDeclineEnded();
     final token = config.sipToken;
     final notificationToken = config.notificationToken;
     UserVariables? notificationParams;
