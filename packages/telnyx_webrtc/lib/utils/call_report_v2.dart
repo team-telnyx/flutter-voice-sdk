@@ -627,6 +627,28 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     _enqueue((client) => client.suspendTelemetry(), critical: true);
   }
 
+  /// Cycles the native telemetry transport after a signaling (re)connect (E4).
+  ///
+  /// The native V2 sender only drains its pending queue when it reaches the
+  /// authenticated state — `drain()` runs from the telemetry login response —
+  /// so a transport whose WebSocket was severed without a close callback during
+  /// a connectivity loss never re-drains, even after the signaling socket
+  /// reconnects: re-opening the signaling socket does not touch the telemetry
+  /// transport. Suspending (closes the transport socket, sender back to `idle`)
+  /// and resuming (fresh open → telemetry login → drain) re-arms that path and
+  /// flushes the V2 records queued while the transport was dead. Best effort:
+  /// a failure here must never break reconnect handling.
+  void refreshTelemetryTransport() {
+    _enqueue((client) async {
+      try {
+        await client.suspendTelemetry();
+        await client.resumeTelemetry();
+      } catch (_) {
+        /* The native sender's own retry backoff still applies. */
+      }
+    });
+  }
+
   void configureAnonymous({
     String targetType = 'ai_assistant',
     String targetId = '',

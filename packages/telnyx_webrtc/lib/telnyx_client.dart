@@ -275,7 +275,13 @@ class TelnyxClient {
   List<ConnectivityResult>? _previousConnectivityResult;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   final ConnectivityChangesProvider _connectivityChanges;
+  /// Live connectivity check used to classify socket closes as network-driven
+  /// (E4); replaceable for tests.
+  Future<List<ConnectivityResult>> Function() _connectivityCheck;
   final Set<Timer> _delayedConnectionTimers = <Timer>{};
+  /// Set by an abrupt socket close; the next socket open cycles the native
+  /// telemetry transport so records queued while it was dead are flushed (E4).
+  bool _telemetryRefreshOnOpen = false;
   int _connectionGeneration = 0;
   String? _v2ServerSessionId;
 
@@ -292,9 +298,15 @@ class TelnyxClient {
   /// Default constructor for the TelnyxClient
   TelnyxClient({
     ConnectivityChangesProvider? connectivityChanges,
+    Future<List<ConnectivityResult>> Function()? connectivityCheck,
     CallReportV2Options callReportV2 = const CallReportV2Options(),
   }) : _connectivityChanges =
-           connectivityChanges ?? (() => Connectivity().onConnectivityChanged) {
+           connectivityChanges ?? (() => Connectivity().onConnectivityChanged),
+       _connectivityCheck =
+           connectivityCheck ?? Connectivity().checkConnectivity {
+    // E4: the socket close handler probes connectivity to classify an
+    // unannounced socket close as `closed_by network` in the V2 Call Report.
+    txSocket.networkLostProbe = _isNetworkLostNow;
     callReportV2Owner = CallReportV2Owner(
       VersionUtils.getSDKVersion(),
       callReportV2,
@@ -2115,6 +2127,15 @@ class TelnyxClient {
       // This prevents treating the initial status report as a connectivity change.
       if (_previousConnectivityResult == null) {
         _previousConnectivityResult = connectivityResult;
+        if (connectivityResult.contains(ConnectivityResult.none)) {
+          // The first report of no connectivity IS the loss itself, not an
+          // initial status report (E4: airplane mode flipped right after the
+          // listener was registered): handle it like any other network loss.
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('No available network types');
+          _handleNetworkLost();
+        }
         return;
       }
 
@@ -2172,6 +2193,56 @@ class TelnyxClient {
         onReport: callReportV2Owner.consoleLog,
       ).e('close() | error closing the WebSocket: $error');
     }
+  }
+
+  /// Reports whether the device currently has no network connectivity, used by
+  /// [TxSocket] to classify an unannounced signaling socket close as
+  /// `closed_by network` in the V2 Call Report (E4). Prefers a live
+  /// connectivity check and falls back to the last reported state.
+  Future<bool> _isNetworkLostNow() async {
+    try {
+      final results = await _connectivityCheck().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () =>
+            _previousConnectivityResult ?? const <ConnectivityResult>[],
+      );
+      return results.contains(ConnectivityResult.none);
+    } catch (_) {
+      return (_previousConnectivityResult ?? const <ConnectivityResult>[])
+          .contains(ConnectivityResult.none);
+    }
+  }
+
+  /// E5: reports a failed `getUserMedia` (or otherwise failed media setup) on
+  /// [callId] as a coded V2 `error` ([errorCode], default 42003
+  /// MEDIA_GET_USER_MEDIA_FAILED; the media classifier passes 42001 for a
+  /// denied permission), surfaces it through the structured [onTelnyxError]
+  /// path, and tears the call down locally so it does not dangle in the
+  /// `new`/`connecting` state without ever reaching signaling.
+  void failCallForMediaSetupError(
+    String? callId,
+    Object error, {
+    int errorCode = TelnyxErrorCodes.mediaGetUserMediaFailed,
+  }) {
+    emitStructuredErrorCode(
+      errorCode,
+      originalError: error,
+      callId: callId,
+    );
+    final call = callId == null ? null : calls[callId];
+    if (call == null) return;
+    call.failLocallyForMediaSetupError();
+  }
+
+  /// E5: tears [callId] down locally after a failed media setup without
+  /// emitting another fact (idempotent); used by the async invite/answer
+  /// paths when the coded error has already been reported.
+  void endCallForMediaSetupError(String? callId) {
+    final call = callId == null ? null : calls[callId];
+    if (call == null) return;
+    if (call.callState.isDone || call.callState.isDropped) return;
+    if (call.callState == CallState.error) return;
+    call.failLocallyForMediaSetupError();
   }
 
   /// Set the custom logger for the SDK
@@ -2708,6 +2779,12 @@ class TelnyxClient {
     GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient._credentialLoginWithDecline: Sending login with decline_push=true',
     );
+    // Resume the V2 telemetry transport for this login exactly like the
+    // regular credentialLogin does: the app's pause-disconnect suspended it,
+    // and without this the decline's frames (push events, call_action
+    // decline, socket_closed) queue against a suspended sender and are
+    // dropped by the post-decline disconnect (W22-FL-PUSHDECLINE).
+    callReportV2Owner.configureSip(config.sipUser, config.sipPassword);
     final uuid = const Uuid().v4();
     final user = config.sipUser;
     final password = config.sipPassword;
@@ -2777,6 +2854,8 @@ class TelnyxClient {
       'TelnyxClient._tokenLoginWithDecline: Sending login with decline_push=true',
     );
     final uuid = const Uuid().v4();
+    // See _credentialLoginWithDecline: resume the V2 telemetry transport.
+    callReportV2Owner.configureToken(config.sipToken);
     final token = config.sipToken;
     final notificationToken = config.notificationToken;
     UserVariables? notificationParams;
@@ -5143,6 +5222,13 @@ class TelnyxClient {
     GlobalLogger(
       onReport: callReportV2Owner.consoleLog,
     ).i('TelnyxClient._onOpen: WebSocket connected event triggered.');
+    // E4: after an abrupt close, cycle the native telemetry transport on the
+    // reconnect so the records queued while it was dead are flushed once
+    // connectivity returns. A first connect never cycles it.
+    if (_telemetryRefreshOnOpen) {
+      _telemetryRefreshOnOpen = false;
+      callReportV2Owner.refreshTelemetryTransport();
+    }
   }
 
   void _onClose(bool wasClean, int code, String reason) {
@@ -5151,6 +5237,7 @@ class TelnyxClient {
 
     GlobalLogger(onReport: callReportV2Owner.consoleLog).i('WebSocket closed');
     if (wasClean == false) {
+      _telemetryRefreshOnOpen = true;
       GlobalLogger(
         onReport: callReportV2Owner.consoleLog,
       ).i('WebSocket abrupt disconnection');

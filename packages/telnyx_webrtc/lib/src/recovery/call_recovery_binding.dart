@@ -1,7 +1,9 @@
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:telnyx_webrtc/call.dart';
+import 'package:telnyx_webrtc/model/call_state.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_codes.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_warning_codes.dart';
+import 'package:telnyx_webrtc/model/network_reason.dart';
 import 'package:telnyx_webrtc/peer/peer.dart'
     if (dart.library.html) 'package:telnyx_webrtc/peer/web/peer.dart';
 import 'package:telnyx_webrtc/src/recovery/call_recovery_monitor.dart';
@@ -120,5 +122,37 @@ class CallRecoveryBinding extends CallRecoveryDelegate {
       message: 'Call recovery failed after one reconnect/reattach attempt',
       callId: _callId,
     );
+    _endCallAfterRecoveryFailure();
+  }
+
+  /// Ends the call locally after recovery gave up (E4): the recovery episode
+  /// cannot produce a replacement, so the call must not dangle. Matches the
+  /// native Android parity: the V2 `call_ended` fact is emitted exactly once
+  /// by the dropped-state transition with end reason `network_lost`, the
+  /// call's last state mapped to `recovering` and `answered` per state.
+  void _endCallAfterRecoveryFailure() {
+    final call = _call;
+    final callId = _callId;
+    if (call.callState.isDone ||
+        call.callState.isDropped ||
+        call.callState == CallState.error) {
+      return;
+    }
+    if (!identical(_client.calls[callId], call)) return;
+    if (!call.callState.isReconnecting) {
+      call.callHandler.changeState(
+        CallState.reconnecting.withNetworkReason(NetworkReason.networkLost),
+      );
+    }
+    if (call.callState.isDone || call.callState.isDropped) return;
+    call.callHandler.changeState(
+      CallState.dropped.withNetworkReason(NetworkReason.networkLost),
+    );
+    call.stopAudio();
+    call.peerConnection?.closeSession();
+    _client.calls.remove(callId);
+    _client.discardCallRecoveryState(callId);
+    _client.onCallStateChangedToActive(callId);
+    _client.callManager.endCurrentAndUnholdLast(callId);
   }
 }

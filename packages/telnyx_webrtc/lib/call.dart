@@ -132,6 +132,33 @@ class Call {
     _v2TerminationReason = termination;
   }
 
+  /// Ends the call locally after a failed media setup (E5): the coded V2
+  /// `error` fact has already been emitted by the caller, so this only moves
+  /// the call to its terminal [CallState.error] state — which emits the V2
+  /// `call_ended` fact with end reason `failed` (answered false: the call
+  /// never reached signaling) — and cleans the local resources up so the call
+  /// does not dangle. Never sends a BYE: the invite was never accepted (or
+  /// never sent), so there is no session to end remotely.
+  void failLocallyForMediaSetupError() {
+    if (callState.isDone || callState.isDropped || callState == CallState.error) {
+      return;
+    }
+    try {
+      peerConnection?.closeSession();
+    } catch (_) {
+      /* A failing peer disposal must not block the teardown. */
+    }
+    stopAudio();
+    callHandler.changeState(CallState.error);
+    callEnded();
+    if (callId != null) {
+      _txClient.calls.remove(callId!);
+      _txClient.onCallStateChangedToActive(callId);
+      _txClient.latencyTracker.cancelCallTracking(callId!);
+      _txClient.callManager.endCurrentAndUnholdLast(callId!);
+    }
+  }
+
   Future<void> _finishV2(String id, CallState terminal) =>
       _v2EndFuture ??= () async {
         final binding = callReportV2Binding;

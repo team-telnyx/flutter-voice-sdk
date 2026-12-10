@@ -24,6 +24,15 @@ class TxSocket with TxSocketPingMetricsMixin {
   String hostAddress;
   CallReportV2Owner? callReportV2Owner;
 
+  /// Optional probe reported as `true` when the device currently has no
+  /// network connectivity. An unannounced (non-client) socket close while the
+  /// probe reports no connectivity is classified as `closed_by network` in the
+  /// V2 `socket_closed` fact — the native KMP bridge maps `failed: true` to
+  /// the network close — instead of `closed_by server`. Defaults to a probe
+  /// that never reports a lost network (hosts and tests inject the real
+  /// connectivity state; parity with the React Native SDK).
+  Future<bool> Function() networkLostProbe = () async => false;
+
   WebSocket? _socket;
   late OnOpenCallback onOpen;
   late OnMessageCallback onMessage;
@@ -73,17 +82,7 @@ class TxSocket with TxSocketPingMetricsMixin {
           messageCallback.call(data);
         },
         onDone: () {
-          if (!_isActiveSocket(generation, socket)) return;
-
-          callReportV2Owner?.socketClosed(code: socket.closeCode, reason: socket.closeReason);
-          cleanPingIntervals();
-          closeCallback.call(
-            socket.closeCode ?? 0,
-            socket.closeReason ?? 'Closed for unknown reason',
-          );
-          if (identical(_socket, socket)) {
-            _socket = null;
-          }
+          _onSocketDone(socket, generation, closeCallback);
         },
       );
 
@@ -101,6 +100,40 @@ class TxSocket with TxSocketPingMetricsMixin {
       callReportV2Owner?.socketClosed(code: 500, reason: e.toString(), failed: true);
       cleanPingIntervals();
       closeCallback.call(500, e.toString());
+    }
+  }
+
+  /// Handles a socket that was closed from the remote side (or by the OS
+  /// network stack): classifies the V2 `socket_closed` as network-driven when
+  /// the device has no connectivity at that moment (E4), keeping the close
+  /// code and reason in the payload.
+  Future<void> _onSocketDone(
+    WebSocket socket,
+    int generation,
+    OnCloseCallback closeCallback,
+  ) async {
+    if (!_isActiveSocket(generation, socket)) return;
+
+    var lost = false;
+    try {
+      lost = await networkLostProbe() == true;
+    } catch (_) {
+      /* An unavailable probe keeps the previous `closed_by server` behavior. */
+    }
+    if (!_isActiveSocket(generation, socket)) return;
+
+    callReportV2Owner?.socketClosed(
+      code: socket.closeCode,
+      reason: socket.closeReason,
+      failed: lost,
+    );
+    cleanPingIntervals();
+    closeCallback.call(
+      socket.closeCode ?? 0,
+      socket.closeReason ?? 'Closed for unknown reason',
+    );
+    if (identical(_socket, socket)) {
+      _socket = null;
     }
   }
 

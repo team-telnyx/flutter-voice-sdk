@@ -319,34 +319,43 @@ class Peer {
     Map<String, String> customHeaders, {
     List<Map<String, dynamic>>? preferredCodecs,
   }) async {
-    final sessionId = _selfId;
+    try {
+      final sessionId = _selfId;
 
-    final Session session = await _createSession(
-      null,
-      peerId: Uuid().v4(),
-      sessionId: sessionId,
-      callId: callId,
-      media: 'audio',
-      direction: 'outbound',
-      destinationNumber: destinationNumber,
-      callerNumber: callerNumber,
-    );
+      final Session session = await _createSession(
+        null,
+        peerId: Uuid().v4(),
+        sessionId: sessionId,
+        callId: callId,
+        media: 'audio',
+        direction: 'outbound',
+        destinationNumber: destinationNumber,
+        callerNumber: callerNumber,
+      );
 
-    _sessions[sessionId] = session;
+      _sessions[sessionId] = session;
 
-    await _createOffer(
-      session,
-      'audio',
-      callerName,
-      callerNumber,
-      destinationNumber,
-      clientState,
-      callId,
-      telnyxSessionId,
-      customHeaders,
-      preferredCodecs,
-    );
-    onCallStateChange?.call(session, CallState.newCall);
+      await _createOffer(
+        session,
+        'audio',
+        callerName,
+        callerNumber,
+        destinationNumber,
+        clientState,
+        callId,
+        telnyxSessionId,
+        customHeaders,
+        preferredCodecs,
+      );
+      onCallStateChange?.call(session, CallState.newCall);
+    } catch (error) {
+      // The invite is fire-and-forget (void); without this catch a failed
+      // `getUserMedia` used to silently dangle the call in the `new` state
+      // with no V2 error and no invite sent (E5).
+      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
+          .e('Peer :: invite failed: $error');
+      _txClient.endCallForMediaSetupError(callId);
+    }
   }
 
   Future<void> _createOffer(
@@ -659,81 +668,90 @@ class Peer {
     String? answeredDeviceToken,
   }) async {
     CallTimingBenchmark.start();
-    final sessionId = _selfId;
-    final Session session = await _createSession(
-      null,
-      peerId: Uuid().v4(),
-      sessionId: sessionId,
-      callId: callId,
-      media: 'audio',
-      direction: 'inbound',
-      destinationNumber: destinationNumber,
-      callerNumber: callerNumber,
-    );
-    _sessions[sessionId] = session;
-
-    // Extract and cache remote ICE candidates from the SDP
-    if (invite.sdp != null) {
-      _callReportCollector?.cacheIceCandidatesFromSdp(
-        invite.sdp!,
-        isLocal: false,
-      );
-    }
-
     try {
-      await session.peerConnection?.setRemoteDescription(
-        RTCSessionDescription(invite.sdp, 'offer'),
-      );
-    } catch (e) {
-      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e(
-        'Peer :: setRemoteDescription failed in accept(): $e',
-      );
-      _txClient.emitStructuredErrorCode(
-        TelnyxErrorCodes.sdpSetRemoteDescriptionFailed,
-        originalError: e,
+      final sessionId = _selfId;
+      final Session session = await _createSession(
+        null,
+        peerId: Uuid().v4(),
+        sessionId: sessionId,
         callId: callId,
+        media: 'audio',
+        direction: 'inbound',
+        destinationNumber: destinationNumber,
+        callerNumber: callerNumber,
       );
-      rethrow;
-    }
-    CallTimingBenchmark.mark('remote_sdp_set');
+      _sessions[sessionId] = session;
 
-    // Latency milestones for inbound call remote SDP
-    _txClient.latencyTracker
-        .markCallMilestone(callId, LatencyTracker.milestoneRemoteSdpReceived);
-    _txClient.latencyTracker
-        .markCallMilestone(callId, LatencyTracker.milestoneRemoteSdpSet);
-
-    // Process any queued candidates after setting remote SDP
-    if (session.remoteCandidates.isNotEmpty) {
-      GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
-        'Peer :: Processing queued remote candidates after setting remote SDP in accept',
-      );
-      for (var candidate in session.remoteCandidates) {
-        if (candidate.candidate != null) {
-          GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
-              .i('Peer :: Adding queued candidate: ${candidate.candidate}');
-          await session.peerConnection?.addCandidate(candidate);
-        }
+      // Extract and cache remote ICE candidates from the SDP
+      if (invite.sdp != null) {
+        _callReportCollector?.cacheIceCandidatesFromSdp(
+          invite.sdp!,
+          isLocal: false,
+        );
       }
-      session.remoteCandidates.clear();
+
+      try {
+        await session.peerConnection?.setRemoteDescription(
+          RTCSessionDescription(invite.sdp, 'offer'),
+        );
+      } catch (e) {
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).e(
+          'Peer :: setRemoteDescription failed in accept(): $e',
+        );
+        _txClient.emitStructuredErrorCode(
+          TelnyxErrorCodes.sdpSetRemoteDescriptionFailed,
+          originalError: e,
+          callId: callId,
+        );
+        rethrow;
+      }
+      CallTimingBenchmark.mark('remote_sdp_set');
+
+      // Latency milestones for inbound call remote SDP
+      _txClient.latencyTracker
+          .markCallMilestone(callId, LatencyTracker.milestoneRemoteSdpReceived);
+      _txClient.latencyTracker
+          .markCallMilestone(callId, LatencyTracker.milestoneRemoteSdpSet);
+
+      // Process any queued candidates after setting remote SDP
+      if (session.remoteCandidates.isNotEmpty) {
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
+          'Peer :: Processing queued remote candidates after setting remote SDP in accept',
+        );
+        for (var candidate in session.remoteCandidates) {
+          if (candidate.candidate != null) {
+            GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
+                .i('Peer :: Adding queued candidate: ${candidate.candidate}');
+            await session.peerConnection?.addCandidate(candidate);
+          }
+        }
+        session.remoteCandidates.clear();
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
+            .i('Peer :: Cleared queued candidates after processing in accept');
+      }
+
+      await _createAnswer(
+        session,
+        'audio',
+        callerName,
+        callerNumber,
+        destinationNumber,
+        clientState,
+        callId,
+        customHeaders,
+        isAttach,
+        answeredDeviceToken: answeredDeviceToken,
+      );
+
+      onCallStateChange?.call(session, CallState.active);
+    } catch (error) {
+      // The accept path is fire-and-forget (void); without this catch a failed
+      // `getUserMedia` used to silently dangle the call in the connecting
+      // state with no V2 error and no answer sent (E5).
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
-          .i('Peer :: Cleared queued candidates after processing in accept');
+          .e('Peer :: accept failed: $error');
+      _txClient.endCallForMediaSetupError(callId);
     }
-
-    await _createAnswer(
-      session,
-      'audio',
-      callerName,
-      callerNumber,
-      destinationNumber,
-      clientState,
-      callId,
-      customHeaders,
-      isAttach,
-      answeredDeviceToken: answeredDeviceToken,
-    );
-
-    onCallStateChange?.call(session, CallState.active);
   }
 
   Future<void> _createAnswer(
@@ -1086,12 +1104,10 @@ class Peer {
       }
     }
 
-    // Non-recovery path: emit a structured error and fail normally.
-    _txClient.emitStructuredErrorCode(
-      errorCode,
-      originalError: error,
-      callId: callId,
-    );
+    // Non-recovery path: report the classified media error (42001 permission
+    // denied, else 42003 MEDIA_GET_USER_MEDIA_FAILED) and fail the call locally
+    // (E5) instead of leaving it dangling in the new/connecting state.
+    _txClient.failCallForMediaSetupError(callId, error, errorCode: errorCode);
     throw error;
   }
 
