@@ -92,14 +92,19 @@ class CallHandler {
       if (state == CallState.active &&
           reportingCall.callReportV2Binding?.acceptingState == true)
         reportingCall._v2Answered = true;
-      if (state == CallState.done ||
-          state == CallState.dropped ||
-          state == CallState.error) {
+      // DROPPED/RECONNECTING are recoverable states, not terminal ones: the
+      // call only ends when recovery gives up at the reconnection timeout.
+      if (state == CallState.done || state == CallState.error) {
         reportingCall.callReportV2Binding?.state(state);
         unawaited(reportingCall._finishV2(reportingId, state));
       } else {
         reportingCall.callReportV2Binding?.state(state);
       }
+    }
+    if (state == CallState.dropped || state == CallState.reconnecting) {
+      reportingCall?._v2Recovering = true;
+    } else if (state == CallState.active) {
+      reportingCall?._v2Recovering = false;
     }
     call?.callState = state;
     call?._syncRecoveryWithState(state);
@@ -119,6 +124,8 @@ class CallHandler {
 /// creating invitations, declining calls, etc.
 class Call {
   bool _v2Answered = false;
+  bool _v2Recovering = false;
+  bool _v2RecoveryExhausted = false;
   String _v2EndReason = 'unknown';
   CallTerminationReason? _v2TerminationReason;
   Future<void>? _v2EndFuture;
@@ -130,6 +137,15 @@ class Call {
   void markRemoteHangupForReporting([CallTerminationReason? termination]) {
     _v2EndReason = 'remote_hangup';
     _v2TerminationReason = termination;
+  }
+
+  /// Internal SDK fact: recovery gave up on this call (the reconnection
+  /// timeout expired or reconnection is disabled after a network loss). The
+  /// V2 `call_ended` then classifies as `network_lost` with the
+  /// RECOVERY_ON_TIMER_EXPIRE cause and the `sdk:reconnection-timeout`
+  /// initiator, like the Android FIX4 capture.
+  void markRecoveryExhaustedForReporting() {
+    _v2RecoveryExhausted = true;
   }
 
   /// Ends the call locally after a failed media setup (E5): the coded V2
@@ -167,17 +183,29 @@ class Call {
         final timestamp = DateTime.now().toUtc().toIso8601String();
         final durationMs = peerConnection?.existingCallDurationMs ?? 0;
         final answered = _v2Answered;
-        final reason = terminal == CallState.dropped
-            ? 'network_lost'
-            : terminal == CallState.error
-            ? 'failed'
-            : _v2EndReason;
+        // A recovering call (network loss mid-call) is not a terminal event:
+        // the call reports `network_lost` only when recovery gives up — or,
+        // like the JS SDK, when it ends while still recovering.
+        final exhausted = _v2RecoveryExhausted;
+        final recovering = _v2Recovering || terminal == CallState.dropped;
+        final reason =
+            recovering || exhausted || terminal == CallState.dropped
+                ? 'network_lost'
+                : terminal == CallState.error
+                    ? 'failed'
+                    : _v2EndReason;
+        final termination = exhausted
+            ? const CallTerminationReason(
+                cause: 'RECOVERY_ON_TIMER_EXPIRE',
+                causeCode: 102,
+              )
+            : _v2TerminationReason;
         // JS-vocabulary hangup initiator: null means the SDK lost the session.
         final initiator = switch (reason) {
           'local_hangup' => 'app:hangup',
           'remote_hangup' => 'remote:bye',
           'failed' => 'sdk:error',
-          _ => null,
+          _ => exhausted ? 'sdk:reconnection-timeout' : null,
         };
         try {
           await peerConnection?.captureFinalV2Stats(id);
@@ -189,7 +217,7 @@ class Call {
           lastState: lastState,
           answered: answered,
           durationMs: durationMs,
-          termination: _v2TerminationReason,
+          termination: termination,
           initiator: initiator,
           timestamp: timestamp,
         );

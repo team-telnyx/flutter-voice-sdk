@@ -70,6 +70,7 @@ final class CallReportV2Call {
   /// Direction recorded when the native call lease was opened; `call_ended`
   /// classification for unanswered endpoints (rejected/cancelled) depends on it.
   final bool outbound;
+  bool _answered = false;
   final Completer<String?> _handle = Completer<String?>();
   bool _valid = true, _ending = false, _ended = false;
   int _peer = 0;
@@ -141,6 +142,7 @@ final class CallReportV2Call {
   }
 
   void state(CallState state) {
+    if (state == CallState.active) _answered = true;
     if (valid && !_ending)
       _fact(
         (handle) =>
@@ -431,6 +433,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   }) {
     final timestamp = DateTime.now().toUtc().toIso8601String();
     final old = _calls[id];
+    if (old != null) _endReplacedSegment(old, timestamp);
     old?._reject();
     final call = CallReportV2Call._(this, id, outbound);
     if (!enabled || (old == null && _calls.length >= 256)) {
@@ -468,6 +471,33 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       },
     );
     return call;
+  }
+
+  /// A recovery reattach replaces the live call segment (JS
+  /// `sdk:attach-recovery`): the old segment ends `network_lost` with
+  /// NORMAL_CLEARING/16 before the same-id lease is reissued, so the report
+  /// never loses the pre-reattach facts and the recovered segment continues
+  /// under a fresh `call_started`.
+  void _endReplacedSegment(CallReportV2Call old, String timestamp) {
+    if (old._ended) return;
+    old._ended = true;
+    _enqueue((client) async {
+      final handle = await old._handle.future;
+      if (handle == null) return;
+      await client.submit([
+        TelnyxV2Fact.callEndedWithCause(
+          handle,
+          reason: 'network_lost',
+          lastState: V2CallState.recovering.wireName,
+          answered: old._answered,
+          durationMs: 0,
+          cause: 'NORMAL_CLEARING',
+          causeCode: 16,
+          initiator: 'sdk:attach-recovery',
+          timestamp: timestamp,
+        ),
+      ]);
+    }, critical: true);
   }
 
   @override
@@ -965,13 +995,14 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         CallState.ringing => V2CallState.ringing,
         CallState.active => V2CallState.active,
         CallState.held => V2CallState.held,
+        // DROPPED is a recoverable state (like RECONNECTING/RENEGOTIATION):
+        // the report stays in recovery until the call is reattached or
+        // reconnection finally gives up.
         CallState.reconnecting ||
-        CallState.renegotiation =>
+        CallState.renegotiation ||
+        CallState.dropped =>
           V2CallState.recovering,
-        CallState.done ||
-        CallState.dropped ||
-        CallState.error =>
-          V2CallState.hangup,
+        CallState.done || CallState.error => V2CallState.hangup,
       };
 
   /// Classifies `call_ended`'s `end_reason` the way the JS SDK's

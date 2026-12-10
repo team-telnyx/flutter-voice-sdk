@@ -205,7 +205,18 @@ void main() {
         .expand((c) => (c.arguments as Map)['facts'] as List)
         .cast<Map>();
     expect(facts.where((f) => f['type'] == 'stats').length, 1);
-    expect(facts.where((f) => f['type'] == 'callEndedWithCause').length, 1);
+    // The replacement ends the old segment like the JS attach recovery
+    // (network_lost NORMAL_CLEARING/16 sdk:attach-recovery) before its own
+    // terminal fact.
+    final endedFacts =
+        facts.where((f) => f['type'] == 'callEndedWithCause').toList();
+    expect(endedFacts, hasLength(2));
+    expect(endedFacts.first['reason'], 'network_lost');
+    expect(endedFacts.first['cause'], 'NORMAL_CLEARING');
+    expect(endedFacts.first['cause_code'], 16);
+    expect(endedFacts.first['last_state'], 'recovering');
+    expect(endedFacts.first['initiator'], 'sdk:attach-recovery');
+    expect(endedFacts.last['reason'], 'local_hangup');
     owner.shutdown();
     await owner.capturedFrames();
   });

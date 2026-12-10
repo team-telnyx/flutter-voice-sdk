@@ -2422,12 +2422,15 @@ class TelnyxClient {
   }
 
   void _handleNetworkReconnection(NetworkReason reason) {
-    // Check if autoReconnect is enabled before attempting network reconnection
+    // Check for autoReconnect is enabled before attempting network reconnection
     if (!_autoReconnectLogin) {
       GlobalLogger(
         onReport: callReportV2Owner.consoleLog,
       ).i('AutoReconnect is disabled, not attempting network reconnection');
       for (var call in activeCalls().values) {
+        if (call.callState.isDropped || call.callState.isReconnecting) {
+          call.markRecoveryExhaustedForReporting();
+        }
         call.callHandler.changeState(
           CallState.dropped.withNetworkReason(NetworkReason.networkLost),
         );
@@ -2488,6 +2491,12 @@ class TelnyxClient {
           GlobalLogger(
             onReport: callReportV2Owner.consoleLog,
           ).i('Reconnection timeout for call ${call.callId}');
+
+          // Recovery gave up: the recovering call ends `network_lost` with
+          // the RECOVERY_ON_TIMER_EXPIRE cause (not a local hangup).
+          if (call.callState.isDropped || call.callState.isReconnecting) {
+            call.markRecoveryExhaustedForReporting();
+          }
 
           // Change the call state to dropped
           call.callHandler.changeState(
