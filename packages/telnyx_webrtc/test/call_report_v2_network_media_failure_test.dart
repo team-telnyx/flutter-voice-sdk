@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/call.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/call_state.dart';
+import 'package:telnyx_webrtc/model/errors/media_error_classifier.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_codes.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_event.dart';
 import 'package:telnyx_webrtc/model/push_notification.dart';
@@ -66,6 +67,10 @@ void main() {
   Iterable<Map> facts() => nativeCalls
       .where((c) => c.method == 'submit')
       .expand((c) => (c.arguments as Map)['facts'] as List)
+      .cast<Map>();
+
+  Iterable<Map> endedFacts() => facts()
+      .where((f) => f['type'] == 'callEndedWithCause')
       .cast<Map>();
 
   Future<Map> serverClosedSocketFact({required bool networkLost}) async {
@@ -225,6 +230,16 @@ void main() {
       final ended =
           facts().where((f) => f['type'] == 'callEndedWithCause').toList();
       expect(ended, hasLength(1), reason: facts().toList().toString());
+      expect(ended.single['reason'], 'failed');
+
+      // The coded error (a denied permission classifies as 42001
+      // MEDIA_MICROPHONE_PERMISSION_DENIED; the direct call here uses the
+      // 42003 default) is stamped with the call's own handle and lands in
+      // the call report.
+      final errors = facts().where((f) => f['type'] == 'error').toList();
+      expect(errors, hasLength(1), reason: facts().toList().toString());
+      expect(errors.single['code'], '42003');
+      expect(errors.single['call_handle'], 'native-call-lease');
 
       // A second teardown request (the async invite/accept catch) is a no-op.
       client.endCallForMediaSetupError('gum-failed');
@@ -243,6 +258,29 @@ void main() {
         expect(e.error.code, TelnyxErrorCodes.mediaGetUserMediaFailed);
       }
       expect(call.callState, CallState.error);
+    });
+
+    test(
+        'a denied microphone permission classifies to 42001 '
+        'MEDIA_MICROPHONE_PERMISSION_DENIED, the error lands in the call '
+        'report and the call ends failed (E5)', () async {
+      expect(
+        classifyMediaErrorCode(PlatformException(code: 'NotAllowedError')),
+        TelnyxErrorCodes.mediaMicrophonePermissionDenied,
+      );
+      client.failCallForMediaSetupError(
+        'gum-failed',
+        PlatformException(code: 'NotAllowedError'),
+        errorCode: TelnyxErrorCodes.mediaMicrophonePermissionDenied,
+      );
+      await client.callReportV2Owner.capturedFrames();
+      await pumpEventQueue();
+      await client.callReportV2Owner.capturedFrames();
+      final errors = facts().where((f) => f['type'] == 'error').toList();
+      expect(errors, hasLength(1));
+      expect(errors.single['code'], '42001');
+      expect(errors.single['call_handle'], 'native-call-lease');
+      expect(endedFacts().single['reason'], 'failed');
     });
   });
 }

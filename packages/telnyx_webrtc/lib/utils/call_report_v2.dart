@@ -216,12 +216,15 @@ final class CallReportV2Call {
     String? lastStateWire,
   }) {
     if (!valid) return;
-    _ended = true;
     final eventTimestamp =
         timestamp ?? DateTime.now().toUtc().toIso8601String();
     owner._enqueue((client) async {
       final handle = await _handle.future;
       if (!_valid || handle == null) return;
+      // Marked ended when the terminal fact is actually handed over, so
+      // observations enqueued before the end (e.g. a coded media error) still
+      // reach the report while the native lease is live.
+      _ended = true;
       await client.submit([
         TelnyxV2Fact.callEndedWithCause(
           handle,
