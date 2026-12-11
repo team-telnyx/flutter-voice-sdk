@@ -517,8 +517,8 @@ void main() {
     await owner.capturedFrames();
   });
   test(
-      'existing latency measurements forward through actual client call binding',
-      () async {
+      'existing latency measurements accumulate on the call binding '
+      'and leave as one call_timings host event', () async {
     final client =
         _ConnectedClient(const CallReportV2Options(captureOnly: true));
     final handler = CallHandler((_) {}, null);
@@ -535,10 +535,10 @@ void main() {
         .where((c) => c.method == 'submit')
         .expand((c) => (c.arguments as Map)['facts'] as List)
         .cast<Map>();
-    final timings = facts.where((f) => f['type'] == 'callTiming');
-    expect(timings.map((f) => f['field']),
-        ['peer_created_ms', 'ice_gathering_started_ms']);
-    expect(timings.every((f) => (f['elapsedMs'] as num) >= 0), true);
+    // Marks accumulate on the binding; no per-milestone facts leave until the
+    // one call_timings emission.
+    expect(facts.where((f) => f['type'] == 'callTiming'), isEmpty);
+    expect(facts.where((f) => f['type'] == 'hostEvent' && f['event'] == 'call_timings'), isEmpty);
     client.dispose();
     await client.callReportV2Owner.capturedFrames();
   });

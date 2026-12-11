@@ -92,6 +92,28 @@ final class CallReportV2Call {
   final Completer<String?> _handle = Completer<String?>();
   bool _valid = true, _ending = false, _ended = false;
   int _peer = 0;
+
+  /// Canonical timing fields that travel under `extra` in `call_timings`
+  /// (the JS telemetry's own marks), never as schema fields.
+  static const Set<String> _timingExtraFields = {
+    'ice_checking_ms',
+    'peer_connecting_ms',
+    'first_packet_sent_ms',
+  };
+
+  /// Timing marks accumulated for this call, keyed by the canonical field
+  /// names; [LatencyTracker] milestones are the source for the schema fields,
+  /// the peer/stats observations add the rest. Elapsed values stay relative
+  /// to the LatencyTracker call start; only the first mark per field is kept.
+  final Map<String, double> _timings = {};
+
+  /// Telemetry's own marks (JS `extra`).
+  final Map<String, double> _timingsExtra = {};
+
+  bool _timingsSent = false;
+  bool _iceConnectedSeen = false;
+  bool _statsSampleAfterIceConnected = false;
+  Timer? _timingsFallbackTimer;
   bool get valid => _valid && !_ended && owner.enabled;
   bool get acceptingState => valid && !_ending;
 
@@ -104,6 +126,8 @@ final class CallReportV2Call {
   String get lastNonTerminalWireStateName => _lastNonTerminalWireState.wireName;
   void _reject() {
     _valid = false;
+    _timingsFallbackTimer?.cancel();
+    _timingsFallbackTimer = null;
     if (!_handle.isCompleted) _handle.complete(null);
   }
 
@@ -155,20 +179,100 @@ final class CallReportV2Call {
     _fact((handle) => TelnyxV2Fact.mediaSnapshot(handle, payload));
   }
 
-  void timing(String field, int elapsedMs, {bool complete = false}) {
-    if (acceptingState && elapsedMs >= 0)
-      _fact(
-        (handle) => TelnyxV2Fact.callTiming(
-          handle,
-          field,
-          elapsedMs.toDouble(),
-          complete: complete,
-        ),
-      );
+  /// Records one call timing mark, elapsed milliseconds since the
+  /// LatencyTracker call start. With the strict host-event bridge the marks
+  /// accumulate on this lease and the report sends exactly one
+  /// `call_timings` host event per call, once the call is active with DTLS
+  /// connected and ICE connected plus a post-ICE stats sample ran (or the
+  /// fallback fired); only the first mark per field is kept. Bridges without
+  /// host events keep the legacy per-milestone `callTiming` fact (the shared
+  /// bridge accumulates and re-emits the whole map per mark); the telemetry's
+  /// own marks (extras) have no such field there.
+  void timing(String field, int elapsedMs) {
+    if (!acceptingState || elapsedMs < 0) return;
+    if (!owner.hostEventFacts) {
+      if (!_timingExtraFields.contains(field)) {
+        _fact((handle) => TelnyxV2Fact.callTiming(
+              handle,
+              field,
+              elapsedMs.toDouble(),
+              complete: field == 'call_active_ms',
+            ));
+      }
+      return;
+    }
+    _recordTiming(field, elapsedMs.toDouble());
+  }
+
+  /// Ends the call_timings accumulation for a terminating or replaced
+  /// segment, returning the `complete=false` payload when the call never
+  /// reached the emission conditions (JS sends its marks once, with
+  /// `complete` false when the call ends early).
+  Map<String, Object?>? takeTimingsForEnd() {
+    _timingsFallbackTimer?.cancel();
+    _timingsFallbackTimer = null;
+    if (_timingsSent || !owner.hostEventFacts) return null;
+    _timingsSent = true;
+    return timingsPayload(complete: false);
+  }
+
+  Map<String, Object?> timingsPayload({required bool complete}) => {
+        'complete': complete,
+        ..._timings,
+        if (_timingsExtra.isNotEmpty) 'extra': Map.of(_timingsExtra),
+      };
+
+  void _recordTiming(String field, double elapsedMs) {
+    if (_timingsSent) return;
+    final isExtra = _timingExtraFields.contains(field);
+    final target = isExtra ? _timingsExtra : _timings;
+    if (target.containsKey(field)) return;
+    target[field] = elapsedMs;
+    if (!isExtra && field == 'ice_connected_ms') {
+      _iceConnectedSeen = true;
+    }
+    _maybeEmitTimings();
+  }
+
+  /// Notes one V2 stats sample collected for this call (see
+  /// `_collectV2Stats`), so post-ICE packet evidence can complete the
+  /// call_timings emission conditions.
+  void statsSampleObserved() {
+    if (_iceConnectedSeen) _statsSampleAfterIceConnected = true;
+    _maybeEmitTimings();
+  }
+
+  bool _callTimingsReady() =>
+      (_answered || _timings.containsKey('call_active_ms')) &&
+      _timings.containsKey('dtls_connected_ms');
+
+  void _maybeEmitTimings() {
+    if (_timingsSent || !valid || !_callTimingsReady()) return;
+    if (_iceConnectedSeen && _statsSampleAfterIceConnected) {
+      _submitTimings(complete: true);
+      return;
+    }
+    _timingsFallbackTimer ??= Timer(owner.callTimingsFallbackDelay, () {
+      _timingsFallbackTimer = null;
+      if (_timingsSent || !valid || !_callTimingsReady()) return;
+      _submitTimings(complete: true);
+    });
+  }
+
+  void _submitTimings({required bool complete}) {
+    if (_timingsSent) return;
+    _timingsSent = true;
+    _timingsFallbackTimer?.cancel();
+    _timingsFallbackTimer = null;
+    _fact((handle) =>
+        TelnyxV2Fact.hostEvent('call_timings', timingsPayload(complete: complete), callHandle: handle));
   }
 
   void state(CallState state) {
-    if (state == CallState.active) _answered = true;
+    if (state == CallState.active) {
+      _answered = true;
+      _maybeEmitTimings();
+    }
     var wireState = CallReportV2Owner.mapState(state);
     if (state == CallState.dropped || state == CallState.reconnecting) {
       if (_recoveryPending ||
@@ -264,6 +368,10 @@ final class CallReportV2Call {
     if (!valid) return;
     final eventTimestamp =
         timestamp ?? DateTime.now().toUtc().toIso8601String();
+    // The single call_timings fact leaves before the terminal one, with
+    // complete=false when the emission conditions never held (JS
+    // _sendTimings(false) on end).
+    final pendingTimings = takeTimingsForEnd();
     owner._enqueue((client) async {
       final handle = await _handle.future;
       if (!_valid || handle == null) return;
@@ -272,6 +380,10 @@ final class CallReportV2Call {
       // reach the report while the native lease is live.
       _ended = true;
       await client.submit([
+        if (pendingTimings != null)
+          TelnyxV2Fact.hostEvent('call_timings', pendingTimings,
+                  callHandle: handle)
+              .at(eventTimestamp),
         TelnyxV2Fact.callEndedWithCause(
           handle,
           reason: CallReportV2Owner.classifyEndReason(
@@ -481,6 +593,11 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   @visibleForTesting
   Future<void> Function(Duration duration) flushWaitFor = Future<void>.delayed;
 
+  /// Test seam: the call_timings emission fallback delay. Tests shorten it so
+  /// the fallback path stays deterministic without a wall clock.
+  @visibleForTesting
+  Duration callTimingsFallbackDelay = const Duration(seconds: 3);
+
   late Future<TelnyxV2Client?> _client;
   final _pending = Queue<_Operation>();
   final _calls = <String, CallReportV2Call>{};
@@ -603,6 +720,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   void _endReplacedSegment(CallReportV2Call old, String timestamp) {
     if (old._ended) return;
     old._ended = true;
+    final pendingTimings = old.takeTimingsForEnd();
     // Gap #3: like the JS attach-recovery hangup, the old leg moves to
     // `recovering` only now, at the reattach (it stayed active offline).
     final enterRecovering =
@@ -614,6 +732,10 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       final handle = await old._handle.future;
       if (handle == null) return;
       await client.submit([
+        if (pendingTimings != null)
+          TelnyxV2Fact.hostEvent('call_timings', pendingTimings,
+                  callHandle: handle)
+              .at(timestamp),
         if (enterRecovering)
           TelnyxV2Fact.callState(
             handle,

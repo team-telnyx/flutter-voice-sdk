@@ -59,6 +59,7 @@ class LatencyTracker {
 
   // Peer connection milestones
   static const String milestonePeerConnected = 'peer_connected';
+  static const String milestonePeerConnecting = 'peer_connecting';
   static const String milestoneFirstRtpSent = 'first_rtp_sent';
   static const String milestoneFirstRtpReceived = 'first_rtp_received';
   static const String milestoneMediaActive = 'media_active';
@@ -74,6 +75,10 @@ class LatencyTracker {
 
   // ===== Per-Call Tracking =====
   final Map<String, _CallTrackingState> _callTrackers = {};
+
+  /// Call start times of completed calls, retained so direct V2 binding
+  /// marks keep the LatencyTracker call-start origin.
+  final Map<String, int> _completedCallStarts = {};
 
   // ===== Listeners =====
   LatencyMetricsCallback? _latencyMetricsListener;
@@ -168,6 +173,20 @@ class LatencyTracker {
     markCallMilestone(callId, milestone);
   }
 
+  /// Milliseconds elapsed since the call's tracking started, or null when the
+  /// call was never tracked. Call start times of already-completed calls stay
+  /// observable so marks recorded directly on the V2 report binding after
+  /// [completeCallTracking] keep the same call-start origin.
+  int? elapsedSinceCallStart(String callId) {
+    final state = _callTrackers[callId];
+    if (state != null) {
+      return DateTime.now().millisecondsSinceEpoch - state.startTime;
+    }
+    final completedStart = _completedCallStarts[callId];
+    if (completedStart == null) return null;
+    return DateTime.now().millisecondsSinceEpoch - completedStart;
+  }
+
   /// Marks when an inbound call invite is received.
   /// Call this when the invite arrives, before user answers.
   void markInviteReceived(String callId) {
@@ -258,6 +277,13 @@ class LatencyTracker {
     GlobalLogger().i('Call $callId completed in ${totalTime}ms');
     GlobalLogger().d(metrics.toString());
 
+    // Retain the call's start time so direct V2 binding marks recorded after
+    // completion keep the LatencyTracker call-start origin.
+    while (_completedCallStarts.length >= 32) {
+      _completedCallStarts.remove(_completedCallStarts.keys.first);
+    }
+    _completedCallStarts[callId] = state.startTime;
+
     // Clean up
     _callTrackers.remove(callId);
     return timingsLogs;
@@ -311,6 +337,7 @@ class LatencyTracker {
     _registrationMilestones.clear();
     _isTrackingRegistration = false;
     _callTrackers.clear();
+    _completedCallStarts.clear();
   }
 
   // ===== CallTimings Log Generation =====

@@ -363,16 +363,14 @@ class TelnyxClient {
         'call_answered_by_remote': 'remote_answered_ms',
         'remote_sdp_set': 'remote_description_applied_ms',
         'call_active': 'call_active_ms',
+        'ice_checking': 'ice_checking_ms',
+        'peer_connecting': 'peer_connecting_ms',
         'ice_connected': 'ice_connected_ms',
         'dtls_connected': 'dtls_connected_ms',
         'first_rtp_received': 'first_packet_received_ms',
       }[milestone];
       if (field != null)
-        calls[id]?.callReportV2Binding?.timing(
-              field,
-              elapsedMs,
-              complete: milestone == 'call_active',
-            );
+        calls[id]?.callReportV2Binding?.timing(field, elapsedMs);
     };
     onSocketMessageReceived = (TelnyxMessage message) {
       switch (message.socketMethod) {

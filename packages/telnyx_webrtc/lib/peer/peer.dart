@@ -788,30 +788,31 @@ class Peer {
               isLocal: true,
             );
 
+            // Latency milestones for ICE candidates in answer path, on every
+            // gathered local candidate regardless of trickle mode.
+            final currentMetrics =
+                _txClient.latencyTracker.getCurrentCallMetrics(callId);
+            if (currentMetrics == null ||
+                !currentMetrics.milestones
+                    .containsKey(LatencyTracker.milestoneFirstIceCandidate)) {
+              _txClient.latencyTracker.markCallMilestone(
+                callId,
+                LatencyTracker.milestoneFirstIceCandidate,
+              );
+            }
+            // Detect first srflx/relay candidate
+            final candidateStr = candidate.candidate.toString().toLowerCase();
+            if (candidateStr.contains('srflx')) {
+              _txClient.latencyTracker
+                  .markFirstSrflxRelayCandidate(callId, 'srflx');
+            } else if (candidateStr.contains('relay')) {
+              _txClient.latencyTracker
+                  .markFirstSrflxRelayCandidate(callId, 'relay');
+            }
+
             if (_useTrickleIce) {
               // With trickle ICE, send all candidates immediately
               _sendTrickleCandidate(candidate, callId);
-
-              // Latency milestones for ICE candidates in answer path
-              final currentMetrics =
-                  _txClient.latencyTracker.getCurrentCallMetrics(callId);
-              if (currentMetrics == null ||
-                  !currentMetrics.milestones
-                      .containsKey(LatencyTracker.milestoneFirstIceCandidate)) {
-                _txClient.latencyTracker.markCallMilestone(
-                  callId,
-                  LatencyTracker.milestoneFirstIceCandidate,
-                );
-              }
-              // Detect first srflx/relay candidate
-              final candidateStr = candidate.candidate.toString().toLowerCase();
-              if (candidateStr.contains('srflx')) {
-                _txClient.latencyTracker
-                    .markFirstSrflxRelayCandidate(callId, 'srflx');
-              } else if (candidateStr.contains('relay')) {
-                _txClient.latencyTracker
-                    .markFirstSrflxRelayCandidate(callId, 'relay');
-              }
             } else {
               // Traditional ICE: filter and collect candidates
               final candidateString = candidate.candidate.toString();
@@ -1258,6 +1259,7 @@ class Peer {
       switch (sdpSemantics) {
         case 'plan-b':
           peerConnection?.onAddStream = (MediaStream stream) {
+            _markV2Timing(callId, 'first_remote_track_ms');
             onAddRemoteStream?.call(newSession, stream);
             _remoteStreams.add(stream);
           };
@@ -1269,6 +1271,7 @@ class Peer {
             if (event.track.kind == 'video') {
               onAddRemoteStream?.call(newSession, event.streams[0]);
             } else if (event.track.kind == 'audio') {
+              _markV2Timing(callId, 'first_remote_track_ms');
               onAddRemoteStream?.call(newSession, event.streams[0]);
             }
           };
@@ -1293,33 +1296,34 @@ class Peer {
         );
         _reportV2LocalCandidate(candidate);
 
+        // Latency milestones for ICE candidates, on every gathered local
+        // candidate regardless of trickle mode.
+        final currentMetrics =
+            _txClient.latencyTracker.getCurrentCallMetrics(callId);
+        if (currentMetrics == null ||
+            !currentMetrics.milestones
+                .containsKey(LatencyTracker.milestoneFirstIceCandidate)) {
+          _txClient.latencyTracker.markCallMilestone(
+            callId,
+            LatencyTracker.milestoneFirstIceCandidate,
+          );
+        }
+        // Detect first srflx/relay candidate
+        final candidateStr = candidate.candidate.toString().toLowerCase();
+        if (candidateStr.contains('srflx')) {
+          _txClient.latencyTracker
+              .markFirstSrflxRelayCandidate(callId, 'srflx');
+        } else if (candidateStr.contains('relay')) {
+          _txClient.latencyTracker
+              .markFirstSrflxRelayCandidate(callId, 'relay');
+        }
+
         if (_useTrickleIce) {
           // With trickle ICE, send ALL candidates immediately (host, srflx, relay)
           GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog).i(
             'Peer :: Sending trickle ICE candidate: ${candidate.candidate}',
           );
           CallTimingBenchmark.markFirstCandidate();
-
-          // Latency milestones for ICE candidates
-          final currentMetrics =
-              _txClient.latencyTracker.getCurrentCallMetrics(callId);
-          if (currentMetrics == null ||
-              !currentMetrics.milestones
-                  .containsKey(LatencyTracker.milestoneFirstIceCandidate)) {
-            _txClient.latencyTracker.markCallMilestone(
-              callId,
-              LatencyTracker.milestoneFirstIceCandidate,
-            );
-          }
-          // Detect first srflx/relay candidate
-          final candidateStr = candidate.candidate.toString().toLowerCase();
-          if (candidateStr.contains('srflx')) {
-            _txClient.latencyTracker
-                .markFirstSrflxRelayCandidate(callId, 'srflx');
-          } else if (candidateStr.contains('relay')) {
-            _txClient.latencyTracker
-                .markFirstSrflxRelayCandidate(callId, 'relay');
-          }
           _sendTrickleCandidate(candidate, callId);
 
           // (Re)arm the trickle ICE FALLBACK timer. The primary signal is
@@ -1373,6 +1377,10 @@ class Peer {
         case RTCIceConnectionState.RTCIceConnectionStateConnected:
           _txClient.latencyTracker
               .markCallMilestone(callId, LatencyTracker.milestoneIceConnected);
+          // The tracker may already be completed (completeCallTracking ran
+          // when the peer connection connected); record the mark directly on
+          // the report binding so ice_connected_ms is never lost.
+          _markV2Timing(callId, 'ice_connected_ms');
           break;
         case RTCIceConnectionState.RTCIceConnectionStateCompleted:
           _txClient.latencyTracker
@@ -1472,6 +1480,8 @@ class Peer {
         // DTLS handshake starts during peer connection connecting phase
         _txClient.latencyTracker
             .markCallMilestone(callId, LatencyTracker.milestoneDtlsConnecting);
+        _txClient.latencyTracker.markCallMilestone(
+            callId, LatencyTracker.milestonePeerConnecting);
       } else if (state ==
           RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         final Call? currentCall = _txClient.calls[callId];
@@ -1892,6 +1902,18 @@ class Peer {
         _v2SampleClock
           ..reset()
           ..start();
+        binding?.statsSampleObserved();
+        // First-packet marks, from the first V2 stats sample whose counters
+        // moved, measured against the LatencyTracker call start.
+        final elapsed = _txClient.latencyTracker.elapsedSinceCallStart(callId);
+        if (elapsed != null) {
+          if ((numbers['out.packetsSent'] ?? 0) > 0) {
+            binding?.timing('first_packet_sent_ms', elapsed);
+          }
+          if ((numbers['in.packetsReceived'] ?? 0) > 0) {
+            binding?.timing('first_packet_received_ms', elapsed);
+          }
+        }
         binding?.stats(epoch, numbers, intervalMs, pair?.id);
         _reportV2RemoteCandidate(pair, reports, binding);
         _emitV2MediaSnapshot(
@@ -1926,6 +1948,18 @@ class Peer {
     _v2Binding = binding;
     _v2PeerEpoch = epoch;
     _v2CallId = _v2CallId ?? binding.callId;
+  }
+
+  /// Records one call timing mark directly on the V2 report binding, measured
+  /// against the LatencyTracker call start (kept for calls whose tracking
+  /// already completed), so marks that fire after [LatencyTracker]
+  /// completeCallTracking are never lost.
+  void _markV2Timing(String callId, String field) {
+    final binding = _v2Binding ?? _txClient.calls[callId]?.callReportV2Binding;
+    if (binding == null) return;
+    final elapsed = _txClient.latencyTracker.elapsedSinceCallStart(callId);
+    if (elapsed == null) return;
+    binding.timing(field, elapsed);
   }
 
   /// The measured microphone state: null when unmeasurable (no local stream
