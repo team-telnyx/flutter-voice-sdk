@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:telnyx_webrtc/model/call_state.dart';
-import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 
 /// OVN-FLP-2: the call's timing marks accumulate on the report binding and
@@ -16,6 +15,7 @@ void main() {
   final nativeCalls = <MethodCall>[];
 
   setUp(() {
+    nativeCalls.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       nativeCalls.add(call);
@@ -79,10 +79,11 @@ void main() {
     expect(timingsFacts(), isEmpty);
     // The post-ICE stats sample completes the conditions.
     call.stats(0, const {'in.packetsReceived': 120.0}, 1000, null);
+    call.statsSampleObserved();
     await pumpEventQueue();
     final emitted = timingsFacts();
     expect(emitted, hasLength(1));
-    expect(emitted.single['callHandle'], 'native-call-lease');
+    expect(emitted.single['call_handle'], 'native-call-lease');
     final decoded = decodedTimings(emitted.single);
     expect(decoded['complete'], isTrue);
     expect(decoded['dtls_connected_ms'], 6100.0);
@@ -109,21 +110,30 @@ void main() {
     call.state(CallState.active);
     call.timing('ice_connected_ms', 6000);
     // First sample with no packets: nothing is marked.
-    call.stats(0, const {
-      'out.packetsSent': 0.0,
-      'in.packetsReceived': 0.0,
-    }, 1000, null);
+    call.stats(
+        0,
+        const {
+          'out.packetsSent': 0.0,
+          'in.packetsReceived': 0.0,
+        },
+        1000,
+        null);
     // The sample after ICE connected completes the conditions without marks.
+    call.statsSampleObserved();
     await pumpEventQueue();
     final first = decodedTimings(timingsFacts().single);
     expect(first['first_packet_sent_ms'], isNull);
     expect(first['first_packet_received_ms'], isNull);
     expect(timingsFacts(), hasLength(1));
     // A later sample cannot re-open the timings.
-    call.stats(0, const {
-      'out.packetsSent': 500.0,
-      'in.packetsReceived': 900.0,
-    }, 1000, null);
+    call.stats(
+        0,
+        const {
+          'out.packetsSent': 500.0,
+          'in.packetsReceived': 900.0,
+        },
+        1000,
+        null);
     await pumpEventQueue();
     expect(timingsFacts(), hasLength(1));
   });
@@ -140,6 +150,7 @@ void main() {
     call.state(CallState.active);
     call.timing('ice_connected_ms', 6000);
     call.stats(0, const {'in.packetsReceived': 5.0}, 1000, null);
+    call.statsSampleObserved();
     await pumpEventQueue();
     expect(timingsFacts(), hasLength(1));
     call.stats(0, const {'in.packetsReceived': 6.0}, 1000, null);
@@ -160,7 +171,8 @@ void main() {
     expect(decodedTimings(timingsFacts().single)['complete'], isTrue);
   });
 
-  test('call_timings stays pending without ICE connected and reports on the '
+  test(
+      'call_timings stays pending without ICE connected and reports on the '
       'fallback timer', () async {
     final owner = CallReportV2Owner(
       'test',
@@ -215,14 +227,13 @@ void main() {
     final submissions =
         nativeCalls.where((c) => c.method == 'submit').toList(growable: false);
     final timingBatch = submissions
-        .lastWhere((c) =>
-            (c.arguments['facts'] as List)
-                .whereType<Map>()
-                .any((f) => f['event'] == 'call_timings'))
+        .lastWhere((c) => (c.arguments['facts'] as List)
+            .whereType<Map>()
+            .any((f) => f['event'] == 'call_timings'))
         .arguments['facts'] as List;
     expect(timingBatch, hasLength(2));
     expect((timingBatch.first as Map)['event'], 'call_timings');
-    expect((timingBatch.first as Map)['callHandle'], 'native-call-lease');
+    expect((timingBatch.first as Map)['call_handle'], 'native-call-lease');
     expect((timingBatch.last as Map)['type'], 'callEndedWithCause');
   });
 
@@ -236,6 +247,9 @@ void main() {
     addTearDown(owner.shutdown);
     final first = timedCall(owner, 'timed-call-6');
     first.state(CallState.active);
+    // The first segment's native lease must exist before the reattach, like
+    // the production order (the bridge attributes only to known leases).
+    await owner.capturedFrames();
     final second = owner.beginCall(
       'timed-call-6',
       outbound: true,

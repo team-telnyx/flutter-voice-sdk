@@ -38,6 +38,8 @@ class _FeedingSocket extends TxSocket {
 /// host events, like React Native #187 (OVN-RNP-1 edae023/c287630).
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel('com.telnyx/call_report_v2');
+  final nativeCalls = <MethodCall>[];
 
   group('V2SessionTimeline', () {
     test('one session_timings per connect chain, closed at client_ready', () {
@@ -172,9 +174,6 @@ void main() {
   });
 
   group('owner wiring', () {
-    const channel = MethodChannel('com.telnyx/call_report_v2');
-    final nativeCalls = <MethodCall>[];
-
     setUp(() {
       SharedPreferences.setMockInitialValues({});
       ReconnectTokenStore.setSecureBackendForTesting(
@@ -365,9 +364,9 @@ void main() {
           'native-call-lease');
       expect(hostEvent('gateway_check_succeeded')['call_handle'],
           'native-call-lease');
-      expect(hostEvent('session_timings')['call_handle'],
-          'native-call-lease');
-      final failed = submitFacts().firstWhere((f) => f['type'] == 'socketFailed');
+      expect(hostEvent('session_timings')['call_handle'], 'native-call-lease');
+      final failed =
+          submitFacts().firstWhere((f) => f['type'] == 'socketFailed');
       expect(failed['call_handle'], 'native-call-lease');
     });
 
@@ -387,11 +386,15 @@ void main() {
       );
       await owner.capturedFrames();
 
-      for (final event in ['gateway_check_started', 'gateway_check_succeeded',
-          'session_timings']) {
+      for (final event in [
+        'gateway_check_started',
+        'gateway_check_succeeded',
+        'session_timings'
+      ]) {
         expect(hostEvent(event).containsKey('call_handle'), isFalse);
       }
-      final failed = submitFacts().firstWhere((f) => f['type'] == 'socketFailed');
+      final failed =
+          submitFacts().firstWhere((f) => f['type'] == 'socketFailed');
       expect(failed.containsKey('call_handle'), isFalse);
     });
   });

@@ -1,6 +1,5 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 import 'package:telnyx_webrtc/utils/logging/global_logger.dart';
 
@@ -13,6 +12,7 @@ void main() {
   final nativeCalls = <MethodCall>[];
 
   setUp(() {
+    nativeCalls.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       nativeCalls.add(call);
@@ -95,11 +95,11 @@ void main() {
     for (var i = 0; i < 120; i++) {
       owner.consoleLog('info', 'flood $i');
     }
+    await pumpEventQueue();
     final duringBurst = logFacts();
     expect(duringBurst, hasLength(100));
     expect(
-        duringBurst
-            .every((f) => (f['message'] as String).startsWith('flood')),
+        duringBurst.every((f) => (f['message'] as String).startsWith('flood')),
         isTrue);
     await Future<void>.delayed(const Duration(milliseconds: 40));
     owner.consoleLog('info', 'after the refill');
