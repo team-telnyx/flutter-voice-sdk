@@ -180,11 +180,24 @@ class StateParams {
   String? state;
   String? callReportId;
 
+  /// Sessions the backend re-established for this registration (VSDK-1424).
+  ///
+  /// Parse-only additive field: read from the gateway-state `params` when the
+  /// backend includes it. An explicitly-empty list means the registration
+  /// resumed nothing. Deliberately NOT written back by [toJson] — the verto
+  /// wire shape must stay unchanged (CLAUDE.md).
+  List<dynamic>? reattachedSessions;
+
   StateParams({this.state, this.callReportId});
 
   StateParams.fromJson(Map<String, dynamic> json) {
     state = json['state'];
     callReportId = json['call_report_id'];
+    if (json['reattached_sessions'] is List) {
+      reattachedSessions = List<dynamic>.from(
+        json['reattached_sessions'] as List,
+      );
+    }
   }
 
   Map<String, dynamic> toJson() {
