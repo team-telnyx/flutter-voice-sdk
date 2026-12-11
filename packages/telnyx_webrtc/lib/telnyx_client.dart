@@ -2996,14 +2996,18 @@ class TelnyxClient {
     GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient._credentialLoginWithDecline: Sending login with decline_push=true',
     );
+    final uuid = const Uuid().v4();
     // Resume the V2 telemetry transport for this login exactly like the
     // regular credentialLogin does: the app's pause-disconnect suspended it,
     // and without this the decline's frames (push events, call_action
     // decline, socket_closed) queue against a suspended sender and are
     // dropped by the post-decline disconnect (W22-FL-PUSHDECLINE).
-    callReportV2Owner.configureSip(config.sipUser, config.sipPassword);
+    // nextLogin precedes configureSip because login_started is emitted BY
+    // the configure call (KMP API C3).
+    callReportV2Owner
+      ..nextLogin(null, uuid)
+      ..configureSip(config.sipUser, config.sipPassword);
     _reportPushDeclineEnded();
-    final uuid = const Uuid().v4();
     final user = config.sipUser;
     final password = config.sipPassword;
     final notificationToken = config.notificationToken;
@@ -3045,9 +3049,6 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
-    // JS login_started: the shared bridge derives the login timing from the
-    // frame that is about to be sent (a decline login resumes nothing).
-    callReportV2Owner.nextLogin(null, uuid);
     txSocket.send(jsonLoginMessage);
 
     // Disconnect after sending the decline login message. The decline is
@@ -3108,7 +3109,11 @@ class TelnyxClient {
     );
     final uuid = const Uuid().v4();
     // See _credentialLoginWithDecline: resume the V2 telemetry transport.
-    callReportV2Owner.configureToken(config.sipToken);
+    // nextLogin precedes configureToken because login_started is emitted BY
+    // the configure call (KMP API C3).
+    callReportV2Owner
+      ..nextLogin(null, uuid)
+      ..configureToken(config.sipToken);
     _reportPushDeclineEnded();
     final token = config.sipToken;
     final notificationToken = config.notificationToken;
@@ -3149,9 +3154,6 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
-    // JS login_started: the shared bridge derives the login timing from the
-    // frame that is about to be sent (a decline login resumes nothing).
-    callReportV2Owner.nextLogin(null, uuid);
     txSocket.send(jsonLoginMessage);
 
     // Disconnect after sending the decline login message, after a bounded V2
@@ -3861,7 +3863,6 @@ class TelnyxClient {
   /// May return a [TelnyxSocketError] in the case of an authentication error
   @Deprecated('Use connectWithCredential(..) instead')
   void credentialLogin(CredentialConfig config) {
-    callReportV2Owner.configureSip(config.sipUser, config.sipPassword);
     _announcePushRegistration(config);
     _storedCredentialConfig = config;
     // Only start registration tracking if not already started by connectWithCredential
@@ -3883,7 +3884,10 @@ class TelnyxClient {
 
   /// Body of the deprecated [credentialLogin]. Kept as a private async helper
   /// so the reconnect-identity checks (VSDK-1197) can be awaited without
-  /// changing the deprecated public API's `void` signature.
+  /// changing the deprecated public API's `void` signature. The V2 transport
+  /// configure runs here (not in [credentialLogin]) because nextLogin must be
+  /// announced BEFORE the configure that emits login_started, and the resume
+  /// decision needs the reattach check computed below.
   Future<void> _doCredentialLogin(
       CredentialConfig config, int connectionGeneration) async {
     latencyTracker.markRegistrationMilestone(LatencyTracker.milestoneLoginSent);
@@ -3982,9 +3986,12 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
-    // JS login_started: the shared bridge derives the login timing (and the
-    // resume correlation) from the frame that is about to be sent.
-    callReportV2Owner.nextLogin(reattach ? sessid : null, uuid);
+    // JS login_started: nextLogin is announced BEFORE the configure call
+    // that emits login_started (KMP API C3), with the rpc id of the frame
+    // that is about to be sent.
+    callReportV2Owner
+      ..nextLogin(reattach ? sessid : null, uuid)
+      ..configureSip(config.sipUser, config.sipPassword);
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
@@ -4012,7 +4019,6 @@ class TelnyxClient {
   /// May return a [TelnyxSocketError] in the case of an authentication error
   @Deprecated('Use connectWithToken(..) instead')
   void tokenLogin(TokenConfig config) {
-    callReportV2Owner.configureToken(config.sipToken);
     _announcePushRegistration(config);
     _storedTokenConfig = config;
     // Only start registration tracking if not already started by connectWithToken
@@ -4031,7 +4037,10 @@ class TelnyxClient {
 
   /// Body of the deprecated [tokenLogin]. Kept as a private async helper
   /// so the reconnect-identity checks (VSDK-1197) can be awaited without
-  /// changing the deprecated public API's `void` signature.
+  /// changing the deprecated public API's `void` signature. The V2 transport
+  /// configure runs here (not in [tokenLogin]) because nextLogin must be
+  /// announced BEFORE the configure that emits login_started, and the resume
+  /// decision needs the reattach check computed below.
   Future<void> _doTokenLogin(
       TokenConfig config, int connectionGeneration) async {
     latencyTracker.markRegistrationMilestone(LatencyTracker.milestoneLoginSent);
@@ -4135,6 +4144,12 @@ class TelnyxClient {
     GlobalLogger(
       onReport: callReportV2Owner.consoleLog,
     ).i(LogRedactor.redact('Token Login Message $jsonLoginMessage'));
+    // JS login_started: nextLogin is announced BEFORE the configure call
+    // that emits login_started (KMP API C3), with the rpc id of the frame
+    // that is about to be sent.
+    callReportV2Owner
+      ..nextLogin(reattach ? sessid : null, uuid)
+      ..configureToken(config.sipToken);
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
@@ -4249,6 +4264,11 @@ class TelnyxClient {
     bool reconnection = false,
     LogLevel logLevel = LogLevel.none,
   }) async {
+    final uuid = const Uuid().v4();
+    // nextLogin precedes configureAnonymous because login_started is
+    // emitted BY the configure call (KMP API C3); the same rpc id travels
+    // on the anonymous login frame.
+    callReportV2Owner.nextLogin(null, uuid);
     callReportV2Owner
       ..configureAnonymous(
         targetType: targetType,
@@ -4259,8 +4279,6 @@ class TelnyxClient {
     if (conversationId != null && conversationId.trim().isEmpty) {
       throw ArgumentError('conversationId cannot be empty when provided');
     }
-
-    final uuid = const Uuid().v4();
 
     setLogLevel(logLevel);
 

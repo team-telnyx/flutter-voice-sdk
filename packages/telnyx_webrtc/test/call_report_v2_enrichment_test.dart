@@ -107,6 +107,48 @@ void main() {
           .arguments as Map;
       expect(announcement['rpcId'], login['id']);
       expect(announcement['resumeSessionId'], isNull);
+      // nextLogin precedes the configure* that emits login_started
+      // (KMP API C3).
+      final announceIndex =
+          nativeCalls.lastIndexWhere((c) => c.method == 'nextLogin');
+      final configureIndex =
+          nativeCalls.lastIndexWhere((c) => c.method == 'configureSip');
+      expect(announceIndex, greaterThanOrEqualTo(0));
+      expect(configureIndex, greaterThan(announceIndex));
+    });
+
+    test('token login announced before its configure with the frame rpc id',
+        () async {
+      final socket = _FeedingSocket();
+      final client = TelnyxClient(
+        connectivityChanges: () => const Stream.empty(),
+        callReportV2: const CallReportV2Options(captureOnly: true),
+      )
+        ..callReportV2Owner.hostEventFacts = true
+        ..txSocket = socket;
+      socket.callReportV2Owner = client.callReportV2Owner;
+      addTearDown(client.dispose);
+      client.connectWithToken(
+        TokenConfig(
+          sipToken: 'token-value',
+          sipCallerIDName: 'caller',
+          sipCallerIDNumber: '100',
+          notificationToken: 'token',
+          debug: false,
+          logLevel: LogLevel.none,
+        ),
+      );
+      await pumpEventQueue();
+      final login = socket.sent.firstWhere((m) => m['method'] == 'login');
+      await client.callReportV2Owner.capturedFrames();
+      final announceIndex =
+          nativeCalls.lastIndexWhere((c) => c.method == 'nextLogin');
+      final configureIndex =
+          nativeCalls.lastIndexWhere((c) => c.method == 'configureToken');
+      final announcement = nativeCalls[announceIndex].arguments as Map;
+      expect(announcement['rpcId'], login['id']);
+      expect(announcement['resumeSessionId'], isNull);
+      expect(configureIndex, greaterThan(announceIndex));
     });
   });
 
