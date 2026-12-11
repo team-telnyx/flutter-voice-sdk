@@ -2855,7 +2855,6 @@ class TelnyxClient {
       method: SocketMethod.bye,
       params: ReceiveByeParams(
         callID: callId,
-        sipCallId: callId,
         sipCode: terminationReason.sipCode,
         causeCode: terminationReason.causeCode,
         cause: terminationReason.cause,
@@ -6460,6 +6459,10 @@ class TelnyxClient {
                   );
                   onSocketMessageReceived(message);
 
+                  // The SIP Call-ID travels only when the BYE carried one
+                  // (never invented); queued before the call_ended fact.
+                  byeCall
+                      .reportV2SipCallIdFromBye(byeMessage?.params?.sipCallId);
                   byeCall.stopAudio();
                   byeCall.markRemoteHangupForReporting(terminationReason);
                   byeCall.peerConnection?.closeSession();

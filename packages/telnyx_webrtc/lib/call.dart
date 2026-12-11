@@ -485,8 +485,15 @@ class Call {
     callReportV2Binding?.callIdentifiers(
       telnyxLegId: telnyxLegId,
       telnyxSessionId: telnyxSessionId,
-      sipCallId: callId,
     );
+  }
+
+  /// Reports the SIP Call-ID observed on a received telnyx_rtc.bye. Only the
+  /// value the remote signaling actually sent travels (never invented); the
+  /// Verto call UUID is not a SIP Call-ID.
+  void reportV2SipCallIdFromBye(String? sipCallId) {
+    if (sipCallId == null || sipCallId.trim().isEmpty) return;
+    callReportV2Binding?.callIdentifiers(sipCallId: sipCallId);
   }
 
   /// Authoritative signaling datacenter retained across ATTACH recovery.

@@ -329,7 +329,12 @@ void main() {
       expect(identifiers, isNotEmpty);
       expect(identifiers.last['telnyx_session_id'], 'telnyx-session-1');
       expect(identifiers.last['telnyx_leg_id'], 'telnyx-leg-1');
-      expect(identifiers.last['sip_call_id'], 'call-in-flow');
+      // The Verto call UUID is not a SIP Call-ID: no identifier fact may
+      // invent one before the remote BYE carries the real field.
+      for (final fact in identifiers) {
+        expect(fact.containsKey('sip_call_id'), isFalse,
+            reason: fact.toString());
+      }
       final afterStates = facts()
           .where((f) => f['type'] == 'callState')
           .map((f) => f['state'])
@@ -337,6 +342,92 @@ void main() {
       expect(afterStates.indexOf('answering'),
           greaterThan(afterStates.indexOf('new')));
       expect(afterStates.contains('answering'), isTrue);
+    });
+  });
+
+  group('remote BYE identifiers', () {
+    test('the BYE sip_call_id is reported before call_ended', () async {
+      final socket = _FeedingSocket();
+      final client = TelnyxClient(
+        connectivityChanges: () => const Stream.empty(),
+        callReportV2: const CallReportV2Options(captureOnly: true),
+      )
+        ..callReportV2Owner.hostEventFacts = true
+        ..txSocket = socket;
+      socket.callReportV2Owner = client.callReportV2Owner;
+      addTearDown(client.dispose);
+      client.connectWithCredential(
+        CredentialConfig(
+          sipUser: 'user',
+          sipPassword: 'pass',
+          sipCallerIDName: 'caller',
+          sipCallerIDNumber: '100',
+          notificationToken: 'token',
+          debug: false,
+          logLevel: LogLevel.none,
+        ),
+      );
+      await pumpEventQueue();
+      final login = socket.sent.firstWhere((m) => m['method'] == 'login');
+      socket.receive({
+        'jsonrpc': '2.0',
+        'id': login['id'],
+        'result': {'message': 'logged in', 'sessid': 'server-session'},
+      });
+      await pumpEventQueue();
+      socket.receive({
+        'jsonrpc': '2.0',
+        'id': 'invite-1',
+        'method': SocketMethod.invite,
+        'params': <String, dynamic>{
+          'callID': 'call-bye-sip',
+          'caller_id_name': 'Caller',
+          'caller_id_number': '101',
+          'callee_id_number': '100',
+          'sdp': 'offer-sdp',
+          'telnyx_session_id': 'telnyx-session-1',
+          'telnyx_leg_id': 'telnyx-leg-1',
+        },
+      });
+      await pumpEventQueue();
+      socket.receive({
+        'jsonrpc': '2.0',
+        'id': 9,
+        'method': SocketMethod.bye,
+        'params': <String, dynamic>{
+          'callID': 'call-bye-sip',
+          'sip_call_id': 'sip-from-bye',
+          'cause': 'NORMAL_CLEARING',
+          'causeCode': 16,
+          'sipCode': 200,
+        },
+      });
+      await pumpEventQueue();
+      await client.callReportV2Owner.capturedFrames();
+
+      final identifiers = identifierFacts();
+      expect(identifiers, isNotEmpty);
+      expect(identifiers.last['sip_call_id'], 'sip-from-bye');
+      expect(identifiers, hasLength(1));
+      // The Verto call UUID never travels as the SIP Call-ID.
+      for (final fact in identifiers) {
+        expect(
+          fact['sip_call_id'],
+          anyOf(isNull, 'sip-from-bye'),
+          reason: fact.toString(),
+        );
+      }
+      final ordered = facts().toList();
+      final sipIndex = ordered.indexWhere(
+        (f) =>
+            f['type'] == 'callIdentifiers' &&
+            f['sip_call_id'] == 'sip-from-bye',
+      );
+      final endedIndex =
+          ordered.lastIndexWhere((f) => f['type'] == 'callEndedWithCause');
+      expect(sipIndex, greaterThanOrEqualTo(0));
+      expect(endedIndex, greaterThanOrEqualTo(0));
+      expect(sipIndex, lessThan(endedIndex), reason: ordered.toString());
     });
   });
 }
