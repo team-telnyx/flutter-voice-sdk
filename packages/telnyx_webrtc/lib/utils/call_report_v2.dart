@@ -1144,12 +1144,47 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     }
     try {
       // Structural admission only: KMP retains semantic validation and sanitization.
-      if (jsonDecode(frame) is Map<String, dynamic>) {
-        _submit(TelnyxV2Fact.signalingFrame(frame, outbound: outbound));
+      final decoded = jsonDecode(frame);
+      if (decoded is Map<String, dynamic>) {
+        // Gap #7: the KMP sanitizer only knows credential keys, so the push
+        // device token is redacted here, in the telemetry copy only.
+        final cleaned = _withoutPushDeviceToken(decoded);
+        final text = identical(cleaned, decoded) ? frame : jsonEncode(cleaned);
+        _submit(TelnyxV2Fact.signalingFrame(text, outbound: outbound));
       }
     } catch (_) {
       /* Non-object/malformed frames must not poison the reporting owner. */
     }
+  }
+
+  /// `push_device_token` and its spellings (`pushDeviceToken`,
+  /// `push-device-token`): case folded, `-`/`_` separators ignored.
+  static bool _isPushDeviceTokenKey(String key) =>
+      key.replaceAll(RegExp('[-_]'), '').toLowerCase() == 'pushdevicetoken';
+
+  /// [value] with every non-empty push device token, at any depth, replaced
+  /// by `[REDACTED]`; the same instance when there is nothing to redact.
+  static Object? _withoutPushDeviceToken(Object? value) {
+    if (value is Map) {
+      var changed = false;
+      final copy = <String, Object?>{};
+      value.forEach((key, child) {
+        final cleaned =
+            _isPushDeviceTokenKey('$key') && child != null && child != ''
+                ? '[REDACTED]'
+                : _withoutPushDeviceToken(child);
+        changed |= !identical(cleaned, child);
+        copy['$key'] = cleaned;
+      });
+      return changed ? copy : value;
+    }
+    if (value is List) {
+      final copy = [for (final child in value) _withoutPushDeviceToken(child)];
+      for (var i = 0; i < copy.length; i++) {
+        if (!identical(copy[i], value[i])) return copy;
+      }
+    }
+    return value;
   }
 
   void clientReady() => _submit(TelnyxV2Fact.clientReady());
