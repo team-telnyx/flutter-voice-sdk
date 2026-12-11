@@ -1166,8 +1166,13 @@ class CallReportCollector {
   DateTime? _intervalStartTime;
   final DateTime _callStartTime;
   DateTime? _callEndTime;
+
   /// Existing collector timing exposed as a typed host fact; V2 creates no Dart timing reducer.
-  double get elapsedDurationMilliseconds => (_callEndTime ?? DateTime.now()).difference(_callStartTime).inMicroseconds / 1000;
+  double get elapsedDurationMilliseconds =>
+      (_callEndTime ?? DateTime.now())
+          .difference(_callStartTime)
+          .inMicroseconds /
+      1000;
 
   /// Optional listener fired after each stats interval is finalized.
   ///

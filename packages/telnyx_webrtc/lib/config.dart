@@ -31,7 +31,7 @@ class DefaultConfig {
   /// (last-resort fallback for restrictive firewalls that block non-443 traffic)
   static const String defaultTurns443 = 'turns:turn.telnyx.com:443';
 
-/// Production STUN server
+  /// Production STUN server
   static const String defaultStun = 'stun:stun.telnyx.com:3478';
 
   // MARK: - Development TURN/STUN Servers

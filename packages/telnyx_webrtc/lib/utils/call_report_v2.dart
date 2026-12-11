@@ -564,85 +564,277 @@ final class V2LogRateCap {
   }
 }
 
-/// Builds one `call_media_changed` snapshot payload per the protobuf rule 2:
-/// the first snapshot carries `sending` (no device-only initial record) and
-/// later snapshots carry only the groups that changed, never an empty
-/// `changed` list. Pure state machine; the caller owns report parsing.
+/// Builds the per-group media snapshot payloads per the protobuf rule 2: the
+/// first snapshot carries `sending` (the audio area) and later snapshots each
+/// carry one changed group, never an empty `changed` list without data. The
+/// caller gathers the observed values (absent in stays absent); this is a pure
+/// state machine so the change detection stays testable.
 final class CallReportV2MediaTracker {
   bool _sent = false;
   final Map<String, Object?> _previous = {};
+  int _pairChanges = 0;
 
-  /// Returns the next snapshot payload, or null when nothing should be
-  /// reported yet (initial not ready, or no group changed).
-  Map<String, Object?>? next({
-    required bool? sending,
-    String? dtlsState,
-    Map<String, Object?>? codecIn,
-    Map<String, Object?>? codecOut,
-    Map<String, Object?>? localCandidate,
-    Map<String, Object?>? remoteCandidate,
-  }) {
-    final groups = <String, Object?>{};
-    if (sending != null) groups['sending'] = sending;
-    if (dtlsState != null) groups['dtls_state'] = dtlsState;
-    if (codecIn != null) groups['codec_in'] = codecIn;
-    if (codecOut != null) groups['codec_out'] = codecOut;
-    // The candidate-pair group carries data only when both sides decode.
-    if (localCandidate != null && remoteCandidate != null) {
-      groups['local_candidate'] = localCandidate;
-      groups['remote_candidate'] = remoteCandidate;
-    }
-    bool groupChanged(String key) {
-      final value = groups[key];
-      if (value == null) return false;
-      return _previous[key] != value;
-    }
+  /// Records the selected pair identity so the pair-change count is real.
+  Object? _pairId;
 
+  /// Snapshots for the changed groups; empty when nothing changed.
+  List<Map<String, Object?>> next(Map<String, Object?> state) {
     if (!_sent) {
-      // Rule 2: the first snapshot must include `sending`.
-      if (sending == null) return null;
+      final sending = state['sending'];
+      if (sending is! bool) return const [];
       _sent = true;
       _previous
         ..clear()
-        ..addAll(groups);
-      return <String, Object?>{
+        ..addAll(state);
+      final record = <String, Object?>{
         'changed': <String>['initial'],
-        ...groups,
+        'sending': sending,
       };
-    }
-    final changed = <String>[
-      if (groupChanged('codec_in') || groupChanged('codec_out')) 'codec',
-      if (groupChanged('local_candidate') || groupChanged('remote_candidate'))
-        'candidate_pair',
-      if (groupChanged('dtls_state')) 'dtls_state',
-      if (groupChanged('sending')) 'sending',
-    ];
-    if (changed.isEmpty) return null;
-    final subset = <String, Object?>{};
-    const groupKeys = <String, List<String>>{
-      'codec': ['codec_in', 'codec_out'],
-      'candidate_pair': ['local_candidate', 'remote_candidate'],
-      'dtls_state': ['dtls_state'],
-      'sending': ['sending'],
-    };
-    for (final group in changed) {
-      for (final key in groupKeys[group]!) {
-        final value = groups[key];
-        if (value != null) subset[key] = value;
+      for (final key in const ['direction', 'input_settings']) {
+        final value = state[key];
+        if (value != null) record[key] = value;
       }
+      for (final key in const [
+        'input_ready_state',
+        'requested_direction',
+        'remote_track',
+      ]) {
+        final value = state[key];
+        if (value != null) {
+          (record.putIfAbsent('extra', () => <String, Object?>{}) as Map)[key] =
+              value;
+        }
+      }
+      return [record];
     }
+    _trackPair(state);
+    final records = <Map<String, Object?>>[];
+    final audio = _audio(state);
+    if (audio != null) records.add(audio);
+    final codec = _codec(state);
+    if (codec != null) records.add(codec);
+    final pair = _pair(state);
+    if (pair != null) records.add(pair);
+    final peerRecords = _peerState(state);
+    if (peerRecords.isNotEmpty) records.addAll(peerRecords);
     _previous
       ..clear()
-      ..addAll(groups);
-    if (subset.isEmpty) return null;
-    return <String, Object?>{'changed': changed, ...subset};
+      ..addAll(state);
+    return records;
+  }
+
+  void _trackPair(Map<String, Object?> state) {
+    final pairId = state['pair_id'];
+    if (pairId == null || _pairId == pairId) return;
+    _pairChanges++;
+    _pairId = pairId;
+  }
+
+  /// One changed key in this observation reopens the group.
+  bool _changed(Map<String, Object?> state, Iterable<String> keys) {
+    for (final key in keys) {
+      final value = state[key];
+      if (value == null) continue;
+      if (_previous[key] != value) return true;
+    }
+    return false;
+  }
+
+  static const List<String> _audioKeys = [
+    'sending',
+    'direction',
+    'input_settings'
+  ];
+  static const List<String> _audioExtraKeys = [
+    'input_ready_state',
+    'requested_direction',
+    'remote_track',
+  ];
+  static const List<String> _codecKeys = [
+    'codec_in',
+    'codec_out',
+    'target_bitrate_bps',
+  ];
+  static const List<String> _codecExtraKeys = [
+    'mid',
+    'ssrc_in',
+    'ssrc_out',
+    'send_parameters',
+    'receive_parameters',
+  ];
+  static const List<String> _pairKeys = [
+    'local_candidate',
+    'remote_candidate',
+    'pair_state',
+    'pair_nominated',
+  ];
+  static const List<String> _peerExtraKeys = [
+    'dtls_cipher',
+    'dtls_role',
+    'ice_role',
+    'ice_gathering_state',
+    'signaling_state',
+    'local_certificate_algorithm',
+    'remote_certificate_algorithm',
+    'peer_configuration',
+  ];
+
+  Map<String, Object?>? _audio(Map<String, Object?> state) {
+    final audioChanged = _changed(state, _audioKeys);
+    final extraChanged = _changed(state, _audioExtraKeys);
+    if (!audioChanged && !extraChanged) return null;
+    final record = <String, Object?>{
+      'changed': <String>['sending'],
+    };
+    for (final key in _audioKeys) {
+      final value = state[key];
+      if (value == null) continue;
+      record[key] = value;
+    }
+    for (final key in _audioExtraKeys) {
+      final value = state[key];
+      if (value == null) continue;
+      (record.putIfAbsent('extra', () => <String, Object?>{}) as Map)[key] =
+          value;
+    }
+    return record;
+  }
+
+  Map<String, Object?>? _codec(Map<String, Object?> state) {
+    final codecChanged = _changed(state, _codecKeys);
+    final parametersChanged = _changed(state, _codecExtraKeys);
+    if (!codecChanged && !parametersChanged) return null;
+    final record = <String, Object?>{
+      'changed': <String>['codec'],
+    };
+    for (final key in _codecKeys) {
+      final value = state[key];
+      if (value == null) continue;
+      record[key] = value;
+    }
+    for (final key in _codecExtraKeys) {
+      final value = state[key];
+      if (value == null) continue;
+      (record.putIfAbsent('extra', () => <String, Object?>{}) as Map)[key] =
+          value;
+    }
+    return record;
+  }
+
+  Map<String, Object?>? _pair(Map<String, Object?> state) {
+    // The pair area carries data only when both sides decode, like the JS
+    // `_pairArea`.
+    if (state['local_candidate'] == null || state['remote_candidate'] == null) {
+      return null;
+    }
+    if (!_changed(state, _pairKeys)) return null;
+    final record = <String, Object?>{
+      'changed': <String>['candidate_pair'],
+    };
+    for (final key in _pairKeys) {
+      final value = state[key];
+      if (value == null) continue;
+      if (key == 'local_candidate' &&
+          _previous.containsKey('local_candidate')) {
+        final previous = _previous['local_candidate'];
+        if (previous != value) record['previous_local_candidate'] = previous;
+      }
+      if (key == 'remote_candidate' &&
+          _previous.containsKey('remote_candidate')) {
+        final previous = _previous['remote_candidate'];
+        if (previous != value) record['previous_remote_candidate'] = previous;
+      }
+      if (key == 'pair_state' || key == 'pair_nominated') {
+        (record.putIfAbsent('extra', () => <String, Object?>{}) as Map)[key] =
+            value;
+        continue;
+      }
+      record[key] = value;
+    }
+    record['pair_changes'] = _pairChanges.toDouble();
+    return record;
+  }
+
+  /// The peer-state area: one record per typed change; a peer-connection-state
+  /// change is its own record with an empty `changed` list, like the native
+  /// bridge. The other observed facts ride the emitted records.
+  List<Map<String, Object?>> _peerState(Map<String, Object?> state) {
+    final extra = <String, Object?>{};
+    for (final key in _peerExtraKeys) {
+      final value = state[key];
+      if (value == null) continue;
+      extra[key] = value;
+    }
+    final changedKinds = [
+      for (final key in const ['ice_state', 'dtls_state'])
+        if (_changed(state, [key])) key,
+    ];
+    final peerConnectionChanged = _changed(state, ['peer_connection_state']);
+    final hasData = changedKinds.isNotEmpty || peerConnectionChanged;
+    if (!hasData) return const [];
+    String? previousOf(String key) => state[key] != null &&
+            _previous.containsKey(key) &&
+            _previous[key] != state[key]
+        ? _previous[key] as String?
+        : null;
+    Map<String, Object?> recordOf(List<String> kinds) {
+      final record = <String, Object?>{'changed': kinds};
+      for (final key in kinds) {
+        final value = state[key];
+        if (value != null) record[key] = value;
+        final previous = previousOf(key);
+        if (previous != null) record['previous_$key'] = previous;
+      }
+      final srtp = state['srtp_cipher'];
+      if (srtp != null) record['srtp_cipher'] = srtp;
+      final version = state['dtls_version'];
+      if (version != null) record['dtls_version'] = version;
+      if (extra.isNotEmpty) record['extra'] = Map.of(extra);
+      return record;
+    }
+
+    if (changedKinds.isNotEmpty) {
+      final record = recordOf(changedKinds);
+      if (peerConnectionChanged) {
+        // The peer connection state change rides the same record.
+        final value = state['peer_connection_state'];
+        if (value != null) {
+          record['peer_connection_state'] = value;
+          final previous = previousOf('peer_connection_state');
+          if (previous != null)
+            record['previous_peer_connection_state'] = previous;
+        }
+      }
+      return [record];
+    }
+    // Only the peer connection state changed: the native bridge emits it as a
+    // typed record with an empty `changed` list.
+    final value = state['peer_connection_state'];
+    if (value == null) return const [];
+    final record = <String, Object?>{
+      'changed': <String>[],
+      'peer_connection_state': value,
+    };
+    final previous = previousOf('peer_connection_state');
+    if (previous != null) record['previous_peer_connection_state'] = previous;
+    final srtp = state['srtp_cipher'];
+    if (srtp != null) record['srtp_cipher'] = srtp;
+    final version = state['dtls_version'];
+    if (version != null) record['dtls_version'] = version;
+    if (extra.isNotEmpty) record['extra'] = extra;
+    return [record];
   }
 
   /// Forget the tracked snapshot state (new peer epoch).
   void reset() {
     _sent = false;
     _previous.clear();
+    _pairChanges = 0;
+    _pairId = null;
   }
+
+  /// The observed pair change count (never reset between epochs of a call).
+  double get pairChanges => _pairChanges.toDouble();
 }
 
 /// Bounded scheduling and scoped native handles only. No Dart telemetry reducer or socket.

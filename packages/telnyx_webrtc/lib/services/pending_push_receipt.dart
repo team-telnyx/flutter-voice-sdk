@@ -103,11 +103,9 @@ class PendingPushReceipt {
         if (removalRequestedAtIso != null)
           'removal_requested_at': removalRequestedAtIso,
         if (removalReason != null) 'removal_reason': removalReason,
-        if (removalResultAtIso != null)
-          'removal_result_at': removalResultAtIso,
+        if (removalResultAtIso != null) 'removal_result_at': removalResultAtIso,
         if (removalSucceeded != null) 'removal_succeeded': removalSucceeded,
-        if (removalDurationMs != null)
-          'removal_duration_ms': removalDurationMs,
+        if (removalDurationMs != null) 'removal_duration_ms': removalDurationMs,
         'recorded_at_ms': recordedAtMs,
       };
 
@@ -304,9 +302,7 @@ class PendingPushReceiptStore {
 
   static bool _isStale(PendingPushReceipt entry) =>
       DateTime.now().millisecondsSinceEpoch - entry.recordedAtMs >
-      (entry.messageKind == _messageKindMissedCall
-              ? missedCallTtl
-              : ttl)
+      (entry.messageKind == _messageKindMissedCall ? missedCallTtl : ttl)
           .inMilliseconds;
 
   static int _oldestIndex(List<PendingPushReceipt> entries) {

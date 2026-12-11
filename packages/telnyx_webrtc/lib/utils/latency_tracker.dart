@@ -11,7 +11,8 @@ import 'package:telnyx_webrtc/utils/logging/global_logger.dart';
 /// - Outbound call latency: Time from newInvite() to first RTP packet
 class LatencyTracker {
   /// Instance-scoped typed host measurements for the shared reporting owner.
-  void Function(String callId, String milestone, int elapsedMs)? onCallMilestone;
+  void Function(String callId, String milestone, int elapsedMs)?
+      onCallMilestone;
 
   // Milestone names for registration
   static const String milestoneLoginInitiated = 'login_initiated';
@@ -163,7 +164,9 @@ class LatencyTracker {
     if (state == null) return;
     final elapsed = DateTime.now().millisecondsSinceEpoch - state.startTime;
     state.milestones[milestone] = elapsed;
-    try { onCallMilestone?.call(callId, milestone, elapsed); } catch (_) {}
+    try {
+      onCallMilestone?.call(callId, milestone, elapsed);
+    } catch (_) {}
   }
 
   /// Marks when the first RTP packet is sent or received.

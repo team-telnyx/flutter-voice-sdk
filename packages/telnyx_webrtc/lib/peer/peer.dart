@@ -82,9 +82,116 @@ const Map<RTCPeerConnectionState, String> peerConnectionStates = {
   RTCPeerConnectionState.RTCPeerConnectionStateClosed: 'closed',
 };
 
+/// Builds the contract-shaped peer configuration extra from the RTC
+/// configuration the SDK built. Only configuration the SDK set travels:
+/// server URLs and whether a credential exists (never the credential
+/// itself), the transport policy, and the SDP semantics.
+Map<String, Object?>? v2PeerConfigurationFor(Map<String, dynamic> config) {
+  final servers = <Map<String, Object?>>[];
+  final raw = config['iceServers'];
+  if (raw is List) {
+    for (final server in raw) {
+      if (server is! TxIceServer) continue;
+      for (final url in server.urls) {
+        if (url.isEmpty) continue;
+        servers.add({
+          'url': url,
+          'has_credential':
+              server.username != null || server.credential != null,
+        });
+        if (servers.length >= 32) break;
+      }
+      if (servers.length >= 32) break;
+    }
+  }
+  final policy = config['iceTransportPolicy'];
+  final semantics = config['sdpSemantics'];
+  final out = <String, Object?>{
+    if (servers.isNotEmpty) 'ice_servers': servers,
+    if (policy is String && policy.isNotEmpty) 'ice_transport_policy': policy,
+    if (semantics is String && semantics.isNotEmpty) 'sdp_semantics': semantics,
+  };
+  return out.isEmpty ? null : out;
+}
+
 /// The JS name for a peer state, null for values the contract does not model.
 String? peerV2StateName<E extends Object>(Map<E, String> names, E state) =>
     names[state];
+
+/// The audio-area facts gathered from the peer connection.
+class _V2TransceiverFacts {
+  _V2TransceiverFacts({
+    this.direction,
+    this.requestedDirection,
+    this.mid,
+    this.inputSettings,
+    this.remoteTrack,
+  });
+  final String? direction;
+  final String? requestedDirection;
+  final String? mid;
+  final Map<String, Object?>? inputSettings;
+  final Map<String, Object?>? remoteTrack;
+}
+
+/// Builds the contract-shaped rtp parameters map for the codec group extra.
+/// Only the members the platform really reported travel; null when unknown.
+Map<String, Object?>? v2RtpParametersFor(RTCRtpParameters? parameters) {
+  if (parameters == null) return null;
+  final codecs = <Map<String, Object?>>[];
+  for (final codec in parameters.codecs ?? const <RTCRTPCodec>[]) {
+    final mime = codec.name;
+    final clockRate = codec.clockRate;
+    final payloadType = codec.payloadType;
+    if (mime == null ||
+        mime.isEmpty ||
+        clockRate == null ||
+        payloadType == null) {
+      continue;
+    }
+    final fmtp = codec.parameters;
+    codecs.add({
+      'payload_type': payloadType.toDouble(),
+      'mime_type': mime,
+      'clock_rate': clockRate.toDouble(),
+      if (codec.numChannels != null) 'channels': codec.numChannels!.toDouble(),
+      if (fmtp != null && fmtp.isNotEmpty)
+        'sdp_fmtp_line': fmtp.entries
+            .where((entry) => entry.value != null && entry.value != '')
+            .map((entry) => '${entry.key}=${entry.value}')
+            .join(';'),
+    });
+  }
+  final encodings = <Map<String, Object?>>[];
+  for (final encoding in parameters.encodings ?? const <RTCRtpEncoding>[]) {
+    encodings.add({
+      'active': encoding.active,
+      'priority': typeRTCPriorityTypeString[encoding.priority],
+      if (encoding.networkPriority != null)
+        'network_priority': typeRTCPriorityTypeString[encoding.networkPriority],
+      if (encoding.rid != null && encoding.rid!.isNotEmpty) 'rid': encoding.rid,
+      if (encoding.maxBitrate != null)
+        'max_bitrate_bps': encoding.maxBitrate!.toDouble(),
+      if (encoding.maxFramerate != null)
+        'max_framerate': encoding.maxFramerate!.toDouble(),
+      if (encoding.minBitrate != null)
+        'min_bitrate_bps': encoding.minBitrate!.toDouble(),
+      if (encoding.ssrc != null) 'ssrc': encoding.ssrc!.toDouble(),
+    });
+  }
+  final extensions = <String>[];
+  for (final extension in parameters.headerExtensions ?? const []) {
+    final uri = extension.uri;
+    if (uri != null && uri.isNotEmpty) extensions.add(uri);
+  }
+  final out = <String, Object?>{
+    if (codecs.isNotEmpty) 'codecs': codecs,
+    if (encodings.isNotEmpty) 'encodings': encodings,
+    if (extensions.isNotEmpty) 'header_extensions': extensions,
+    'rtcp_reduced_size': parameters.rtcp?.reducedSize ?? false,
+  };
+  return out.isEmpty ? null : out;
+}
 
 /// Represents a peer in the WebRTC communication.
 class Peer {
@@ -1224,6 +1331,15 @@ class Peer {
     currentSession = newSession;
 
     // Parallelize media stream and peer connection creation for faster setup
+    // The RTC configuration the SDK built is snapshotted once (names only:
+    // server URLs and whether a credential exists, never the credential).
+    final rtcConfiguration = {
+      ..._buildIceConfiguration(),
+      ...{'sdpSemantics': sdpSemantics},
+    };
+    _v2PeerConfiguration = v2PeerConfigurationFor(rtcConfiguration);
+    _v2RemoteAudioTrack = null;
+    _v2Transceivers = null;
     if (media != 'data') {
       // Run both operations in parallel since they are independent
       final results = await Future.wait([
@@ -1233,10 +1349,7 @@ class Peer {
           callId: callId,
         ),
         createPeerConnection(
-          {
-            ..._buildIceConfiguration(),
-            ...{'sdpSemantics': sdpSemantics},
-          },
+          rtcConfiguration,
           _dcConstraints,
         ),
       ]);
@@ -1267,10 +1380,7 @@ class Peer {
     } else {
       // Data-only mode: just create peer connection
       peerConnection = await createPeerConnection(
-        {
-          ..._buildIceConfiguration(),
-          ...{'sdpSemantics': sdpSemantics},
-        },
+        rtcConfiguration,
         _dcConstraints,
       );
       CallTimingBenchmark.mark('peer_connection_created');
@@ -1297,6 +1407,9 @@ class Peer {
         case 'plan-b':
           peerConnection?.onAddStream = (MediaStream stream) {
             _markV2Timing(callId, 'first_remote_track_ms');
+            _v2RemoteAudioTrack ??= stream.getAudioTracks().isEmpty
+                ? null
+                : stream.getAudioTracks().first;
             onAddRemoteStream?.call(newSession, stream);
             _remoteStreams.add(stream);
           };
@@ -1309,6 +1422,7 @@ class Peer {
               onAddRemoteStream?.call(newSession, event.streams[0]);
             } else if (event.track.kind == 'audio') {
               _markV2Timing(callId, 'first_remote_track_ms');
+              _v2RemoteAudioTrack ??= event.track;
               onAddRemoteStream?.call(newSession, event.streams[0]);
             }
           };
@@ -1402,6 +1516,7 @@ class Peer {
         reportingEpoch,
         iceConnectionState: peerV2StateName(iceConnectionStates, state),
       );
+      _v2IceConnectionStateName = peerV2StateName(iceConnectionStates, state);
       reportingBinding?.iceConnectionState(reportingEpoch,
           state.name.replaceFirst("RTCIceConnectionState", "").toLowerCase());
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
@@ -1516,6 +1631,7 @@ class Peer {
         reportingEpoch,
         connectionState: peerV2StateName(peerConnectionStates, state),
       );
+      _v2PeerConnectionStateName = peerV2StateName(peerConnectionStates, state);
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Peer Connection State change :: $state');
       CallTimingBenchmark.mark('peer_state_${state.name}');
@@ -1563,6 +1679,7 @@ class Peer {
         reportingEpoch,
         signalingState: peerV2StateName(signalingStates, state),
       );
+      _v2SignalingStateName = peerV2StateName(signalingStates, state);
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Signaling State change :: $state');
       // Log to call report
@@ -1740,12 +1857,13 @@ class Peer {
         ..reset()
         ..start();
       // Rule 2: the call's first media snapshot must carry `sending`.
-      _emitV2MediaSnapshot(
+      await _emitV2MediaSnapshot(
         transport: null,
         inReport: null,
         outReport: null,
         pair: null,
         reports: const [],
+        numbers: const {},
       );
       _v2StatsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (_v2StatsInFlight == null) unawaited(_collectV2Stats(callId));
@@ -1968,12 +2086,13 @@ class Peer {
         }
         binding?.stats(epoch, numbers, intervalMs, pair?.id);
         _reportV2RemoteCandidate(pair, reports, binding);
-        _emitV2MediaSnapshot(
+        await _emitV2MediaSnapshot(
           transport: transport,
           inReport: sources['in'],
           outReport: sources['out'],
           pair: pair,
           reports: reports,
+          numbers: numbers,
         );
       } catch (_) {/* Best-effort observation must not affect call behavior. */}
     }();
@@ -2023,6 +2142,178 @@ class Peer {
     if (tracks.isEmpty) return null;
     return tracks.first.enabled;
   }
+
+  /// The peer-connection states last reported by the callbacks, keyed for the
+  /// media tracker; absent until the platform reports them.
+  String? _v2IceConnectionStateName;
+  String? _v2SignalingStateName;
+  String? _v2PeerConnectionStateName;
+
+  /// The RTC configuration the SDK built for this call (names only).
+  Map<String, Object?>? _v2PeerConfiguration;
+
+  /// The remote audio track observed on the call, for the audio extra.
+  MediaStreamTrack? _v2RemoteAudioTrack;
+
+  /// The transceivers fetched once per peer connection (identity is stable).
+  List<RTCRtpTransceiver>? _v2Transceivers;
+
+  /// Gathers the audio-area facts: the negotiated direction, the applied
+  /// microphone processing, the remote track. Only values the platform really
+  /// reports travel.
+  Future<_V2TransceiverFacts> _v2TransceiverFacts(
+    RTCPeerConnection? connection,
+  ) async {
+    String? directionName;
+    String? requestedName;
+    String? mid;
+    try {
+      final transceivers =
+          _v2Transceivers ??= await connection?.getTransceivers();
+      if (transceivers != null) {
+        for (final transceiver in transceivers) {
+          final transceiverMid = transceiver.mid;
+          if (mid == null && transceiverMid.isNotEmpty) {
+            mid = transceiverMid;
+          }
+          final current = await transceiver.getCurrentDirection();
+          if (directionName == null && current != null) {
+            directionName = current.name
+                .replaceAll('RTCTransceiverDirection', '')
+                .toLowerCase();
+          }
+          final requested = await transceiver.getDirection();
+          if (requestedName == null) {
+            requestedName = requested.name
+                .replaceAll('RTCTransceiverDirection', '')
+                .toLowerCase();
+          }
+        }
+      }
+    } catch (_) {
+      // Best-effort observation must not affect call behavior.
+    }
+    return _V2TransceiverFacts(
+      direction: directionName,
+      requestedDirection: requestedName,
+      mid: mid,
+      inputSettings: _v2InputSettings(),
+      remoteTrack: _v2RemoteTrack(),
+    );
+  }
+
+  Map<String, Object?>? _v2InputSettings() {
+    try {
+      final stream = _localStream;
+      if (stream == null) return null;
+      final tracks = stream.getAudioTracks();
+      if (tracks.isEmpty) return null;
+      final settings = tracks.first.getSettings();
+      if (settings.isEmpty) return null;
+      double? number(Object? value) =>
+          value is num && value.isFinite ? value.toDouble() : null;
+      bool? boolValue(Object? value) => value is bool ? value : null;
+      return {
+        'sample_rate': number(settings['sampleRate']),
+        'channel_count': number(settings['channelCount']),
+        'echo_cancellation': boolValue(settings['echoCancellation']),
+        'auto_gain_control': boolValue(settings['autoGainControl']),
+        'noise_suppression': boolValue(settings['noiseSuppression']),
+      }..removeWhere((key, value) => value == null);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, Object?>? _v2RemoteTrack() {
+    final track = _v2RemoteAudioTrack;
+    if (track == null) return null;
+    return {'enabled': track.enabled};
+  }
+
+  Future<RTCRtpParameters?> _firstSenderParameters(
+    RTCPeerConnection? connection,
+  ) async {
+    try {
+      final senders = await connection?.getSenders();
+      if (senders == null || senders.isEmpty) return null;
+      return senders.first.parameters;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<RTCRtpParameters?> _firstReceiverParameters(
+    RTCPeerConnection? connection,
+  ) async {
+    try {
+      final receivers = await connection?.getReceivers();
+      if (receivers == null || receivers.isEmpty) return null;
+      return receivers.first.parameters;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  double? _encodingSsrc(RTCRtpParameters? parameters) {
+    final encodings = parameters?.encodings;
+    if (encodings == null || encodings.isEmpty) return null;
+    final ssrc = encodings.first.ssrc;
+    if (ssrc == null) return null;
+    return ssrc.toDouble();
+  }
+
+  String? _transportText(StatsReport? transport, String camel, String snake) {
+    final value = transport?.values[camel] ?? transport?.values[snake];
+    if (value is! String || value.isEmpty) return null;
+    return value;
+  }
+
+  String? _statsText(StatsReport? report, String key) {
+    final value = report?.values[key];
+    if (value is! String || value.isEmpty) return null;
+    return value;
+  }
+
+  bool? _statsBool(StatsReport? report, String key) {
+    final value = report?.values[key];
+    if (value is! bool) return null;
+    return value;
+  }
+
+  String? _certificateAlgorithm(
+    StatsReport? transport,
+    List<StatsReport> reports,
+    String camelIdKey,
+    String snakeIdKey,
+  ) {
+    final id = transport?.values[camelIdKey] ?? transport?.values[snakeIdKey];
+    if (id is! String || id.isEmpty) return null;
+    for (final report in reports) {
+      if (report.type != 'certificate' || report.id != id) continue;
+      final algorithm = report.values['fingerprintAlgorithm'] ??
+          report.values['fingerprint_algorithm'];
+      if (algorithm is String && algorithm.isNotEmpty) return algorithm;
+      return null;
+    }
+    return null;
+  }
+
+  /// Drops the oversized RTP parameter extras rather than failing the
+  /// submission; a record that is too large even without them is skipped.
+  Map<String, Object?>? _v2BoundedSnapshot(Map<String, Object?> payload) {
+    if (_v2SnapshotSize(payload) <= 16 * 1024) return payload;
+    final extra = payload['extra'];
+    if (extra is! Map) return null;
+    final reduced = Map.of(extra)
+      ..remove('send_parameters')
+      ..remove('receive_parameters');
+    if (reduced.isEmpty) payload = {...payload}..remove('extra');
+    return _v2SnapshotSize(payload) <= 16 * 1024 ? payload : null;
+  }
+
+  int _v2SnapshotSize(Map<String, Object?> payload) =>
+      utf8.encode(jsonEncode(payload)).length;
 
   double? get _v2SinceGatheringStartedMs {
     final startedAt = _v2IceGatheringStartedAt;
@@ -2191,15 +2482,16 @@ class Peer {
     return null;
   }
 
-  /// One media snapshot per the rule-2 protocol, delegated to the pure
-  /// tracker so the change-detection protocol stays testable.
-  void _emitV2MediaSnapshot({
+  /// One media snapshot per changed group per the rule-2 protocol, delegated
+  /// to the pure tracker so the change-detection protocol stays testable.
+  Future<void> _emitV2MediaSnapshot({
     required StatsReport? transport,
     required StatsReport? inReport,
     required StatsReport? outReport,
     required StatsReport? pair,
     required List<StatsReport> reports,
-  }) {
+    required Map<String, double> numbers,
+  }) async {
     final binding = _v2Binding;
     if (binding == null || !binding.valid) return;
     String? dtlsStateValue;
@@ -2228,16 +2520,58 @@ class Peer {
       return null;
     }
 
-    final payload = _v2MediaTracker.next(
-      sending: _v2SendingState,
-      dtlsState: dtlsStateValue,
-      codecIn: codecIn,
-      codecOut: codecOut,
-      localCandidate: v2CandidateObjectFor(candidateReport(localId)),
-      remoteCandidate: v2CandidateObjectFor(candidateReport(remoteId)),
-    );
-    if (payload == null) return;
-    binding.mediaSnapshot(_v2PeerEpoch, payload);
+    final localReport = candidateReport(localId);
+    final remoteReport = candidateReport(remoteId);
+    final localCandidate = v2CandidateObjectFor(localReport);
+    if (localCandidate != null) {
+      final url = localReport?.values['url'];
+      if (url is String && url.isNotEmpty) localCandidate['url'] = url;
+    }
+    final remoteCandidate = v2CandidateObjectFor(remoteReport);
+    final connection = peerConnection;
+    final transceiverFacts = await _v2TransceiverFacts(connection);
+    final sendParameters = await _firstSenderParameters(connection);
+    final receiveParameters = await _firstReceiverParameters(connection);
+    final state = <String, Object?>{
+      'sending': _v2SendingState,
+      'direction': transceiverFacts.direction,
+      'input_settings': transceiverFacts.inputSettings,
+      'remote_track': transceiverFacts.remoteTrack,
+      'requested_direction': transceiverFacts.requestedDirection,
+      'codec_in': codecIn,
+      'codec_out': codecOut,
+      'target_bitrate_bps': numbers['out.targetBitrate'],
+      'mid': transceiverFacts.mid,
+      'ssrc_out': _encodingSsrc(sendParameters),
+      'ssrc_in': _encodingSsrc(receiveParameters),
+      'send_parameters': sendParameters,
+      'receive_parameters': receiveParameters,
+      'local_candidate': localCandidate,
+      'remote_candidate': remoteCandidate,
+      'pair_id': pair?.id,
+      'pair_state': _statsText(pair, 'state'),
+      'pair_nominated': _statsBool(pair, 'nominated'),
+      'ice_state': _v2IceConnectionStateName,
+      'dtls_state': dtlsStateValue,
+      'peer_connection_state': _v2PeerConnectionStateName,
+      'ice_gathering_state': _v2IceGatheringStateName,
+      'signaling_state': _v2SignalingStateName,
+      'srtp_cipher': _transportText(transport, 'srtpCipher', 'srtp_cipher'),
+      'dtls_version': _transportText(transport, 'tlsVersion', 'tls_version'),
+      'dtls_cipher': _transportText(transport, 'dtlsCipher', 'dtls_cipher'),
+      'dtls_role': _transportText(transport, 'dtlsRole', 'dtls_role'),
+      'ice_role': _transportText(transport, 'iceRole', 'ice_role'),
+      'local_certificate_algorithm': _certificateAlgorithm(
+          transport, reports, 'localCertificateId', 'local_certificate_id'),
+      'remote_certificate_algorithm': _certificateAlgorithm(
+          transport, reports, 'remoteCertificateId', 'remote_certificate_id'),
+      'peer_configuration': _v2PeerConfiguration,
+    }..removeWhere((key, value) => value == null);
+    for (final payload in _v2MediaTracker.next(state)) {
+      final bounded = _v2BoundedSnapshot(payload);
+      if (bounded == null) continue;
+      binding.mediaSnapshot(_v2PeerEpoch, bounded);
+    }
   }
 
   /// Duration already tracked by the V1 collector, not a second Dart reporting clock.
