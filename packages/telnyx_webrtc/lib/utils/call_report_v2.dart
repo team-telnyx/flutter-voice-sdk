@@ -64,9 +64,24 @@ final class _Operation {
 
 /// Immutable per-Call bridge lease. This only rejects stale host callbacks; KMP owns reporting state.
 final class CallReportV2Call {
-  CallReportV2Call._(this.owner, this.callId, this.outbound);
+  CallReportV2Call._(
+    this.owner,
+    this.callId,
+    this.outbound, {
+    this.recoveredLeg = false,
+  });
   final CallReportV2Owner owner;
   final String callId;
+
+  /// Whether this lease replaced a live one for the same call (a recovery
+  /// reattach): like the JS recovered call, its setup reports `recovering`.
+  final bool recoveredLeg;
+
+  /// Gap #3: JS keeps an established call `active` while offline. A drop
+  /// (DROPPED/RECONNECTING) is held here and reported as `recovering` only
+  /// when recovery resolves: the reattach replaces the lease, or the call
+  /// ends while still recovering. A recovery in place reports nothing.
+  bool _recoveryPending = false;
 
   /// Direction recorded when the native call lease was opened; `call_ended`
   /// classification for unanswered endpoints (rejected/cancelled) depends on it.
@@ -153,7 +168,25 @@ final class CallReportV2Call {
 
   void state(CallState state) {
     if (state == CallState.active) _answered = true;
-    final wireState = CallReportV2Owner.mapState(state);
+    var wireState = CallReportV2Owner.mapState(state);
+    if (state == CallState.dropped || state == CallState.reconnecting) {
+      if (_recoveryPending ||
+          _lastNonTerminalWireState == V2CallState.active ||
+          _lastNonTerminalWireState == V2CallState.held) {
+        _recoveryPending = true;
+        return;
+      }
+    } else if (_recoveryPending) {
+      // Recovered in place: the reported state never left it.
+      if (wireState == _lastNonTerminalWireState) {
+        _recoveryPending = false;
+        return;
+      }
+      _reportPendingRecovery();
+    } else if (recoveredLeg && !_answered && state == CallState.connecting) {
+      // JS recovered call: `new -> recovering -> active`.
+      wireState = V2CallState.recovering;
+    }
     // `call_ended` freezes the last non-terminal state like JS; the terminal
     // state facts (hangup) do not move it.
     if (wireState != V2CallState.hangup) _lastNonTerminalWireState = wireState;
@@ -179,8 +212,19 @@ final class CallReportV2Call {
   /// when the lease is no longer accepting facts.
   bool destroy() {
     if (!valid || _ending) return false;
+    _reportPendingRecovery();
     _fact((handle) => TelnyxV2Fact.callState(handle, V2CallState.destroy));
     return true;
+  }
+
+  /// Reports the held drop as `recovering` now that recovery resolved.
+  void _reportPendingRecovery() {
+    if (!_recoveryPending) return;
+    _recoveryPending = false;
+    _lastNonTerminalWireState = V2CallState.recovering;
+    if (valid && !_ending) {
+      _fact((handle) => TelnyxV2Fact.callState(handle, V2CallState.recovering));
+    }
   }
 
   bool beginEnd() {
@@ -470,7 +514,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     final old = _calls[id];
     if (old != null) _endReplacedSegment(old, timestamp);
     old?._reject();
-    final call = CallReportV2Call._(this, id, outbound);
+    final call =
+        CallReportV2Call._(this, id, outbound, recoveredLeg: old != null);
     if (!enabled || (old == null && _calls.length >= 256)) {
       droppedIngress++;
       call._reject();
@@ -516,10 +561,23 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   void _endReplacedSegment(CallReportV2Call old, String timestamp) {
     if (old._ended) return;
     old._ended = true;
+    // Gap #3: like the JS attach-recovery hangup, the old leg moves to
+    // `recovering` only now, at the reattach (it stayed active offline).
+    final enterRecovering =
+        old._lastNonTerminalWireState != V2CallState.recovering && !old._ending;
+    old
+      .._recoveryPending = false
+      .._lastNonTerminalWireState = V2CallState.recovering;
     _enqueue((client) async {
       final handle = await old._handle.future;
       if (handle == null) return;
       await client.submit([
+        if (enterRecovering)
+          TelnyxV2Fact.callState(
+            handle,
+            V2CallState.recovering,
+            timestamp: timestamp,
+          ),
         TelnyxV2Fact.callEndedWithCause(
           handle,
           reason: 'network_lost',

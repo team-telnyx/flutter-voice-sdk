@@ -112,7 +112,7 @@ void main() {
   test('a network drop keeps the call recovering without ending it', () async {
     final client = await connectedClient();
     addTearDown(client.dispose);
-    liveCall(client, 'recovering-call');
+    final call = liveCall(client, 'recovering-call');
     await pumpEventQueue();
     expect(ended(), isEmpty);
 
@@ -121,11 +121,15 @@ void main() {
     await pumpEventQueue();
     await client.callReportV2Owner.capturedFrames();
 
+    expect(call.callState, CallState.dropped);
+    // Gap #3: like JS the reported leg stays `active` while offline;
+    // `recovering` is reported only once recovery resolves.
     expect(
       states().map((f) => f['state']),
-      contains('recovering'),
+      isNot(contains('recovering')),
       reason: states().toString(),
     );
+    expect(states().last['state'], 'active');
     expect(ended(), isEmpty,
         reason: 'a dropped network must not end the call immediately');
     expect(
@@ -158,6 +162,11 @@ void main() {
     expect(end['last_state'], 'recovering');
     expect(end['initiator'], 'sdk:reconnection-timeout');
     expect(end['answered'], isTrue);
+    // Recovery resolved by giving up: active -> recovering -> hangup.
+    expect(
+      states().map((f) => f['state']).skipWhile((s) => s != 'active'),
+      ['active', 'recovering', 'hangup', 'destroy'],
+    );
   });
 
   test(
