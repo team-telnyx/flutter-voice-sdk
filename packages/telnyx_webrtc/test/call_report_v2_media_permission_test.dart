@@ -117,6 +117,25 @@ void main() {
     expect(types.indexOf('callEndedWithCause', at), greaterThan(at));
   });
 
+  test(
+      'a flutter_webrtc String rejection reports the DOMException name, '
+      'never the Dart type', () async {
+    const raw = 'Unable to getUserMedia: getUserMedia(): DOMException, '
+        'NotAllowedError';
+    peer.getUserMediaOverride = (_) async => throw raw;
+    await expectLater(
+      peer.createStream('audio', callId: 'gum-call'),
+      throwsA(anything),
+    );
+    await settle();
+
+    final fact = permissions().single;
+    expect(fact['granted'], isFalse);
+    expect((fact['error'] as Map)['name'], 'NotAllowedError');
+    expect((fact['error'] as Map)['message'], raw);
+    expect((fact['error'] as Map)['code'], '42001');
+  });
+
   test('the recovery retry reports a second answer with after_recovery',
       () async {
     client.applyStructuredConfigForTest(

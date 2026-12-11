@@ -1030,15 +1030,31 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   }
 
   /// The platform error's (name, message), like JS `toErrorInfo` reading a
-  /// DOMException: a [PlatformException]'s code is its name.
+  /// DOMException: a [PlatformException]'s code is its name. flutter_webrtc
+  /// rejects getUserMedia with a plain String carrying the DOMException name
+  /// ("getUserMedia(): DOMException, NotAllowedError"): that name is the JS
+  /// `error.name`, never the Dart type `String`.
   static (String, String) _platformError(Object? error) => switch (error) {
         PlatformException(:final code, :final message) => (
             code.isEmpty ? 'PlatformException' : code,
             message ?? '',
           ),
         null => ('Error', ''),
-        _ => (error.runtimeType.toString(), error.toString()),
+        String() => (_domExceptionName(error) ?? 'Error', error),
+        _ => (
+            _domExceptionName(error.toString()) ??
+                error.runtimeType.toString(),
+            error.toString(),
+          ),
       };
+
+  static final RegExp _domExceptionNamePattern = RegExp(
+    r'\b(NotAllowedError|NotFoundError|NotReadableError|OverconstrainedError|'
+    r'SecurityError|AbortError|InvalidStateError|TypeError)\b',
+  );
+
+  static String? _domExceptionName(String text) =>
+      _domExceptionNamePattern.firstMatch(text)?.group(1);
 
   /// Resolves the call a report observation belongs to: the named call when
   /// one is given (live or not — stale attributions are rejected locally),
