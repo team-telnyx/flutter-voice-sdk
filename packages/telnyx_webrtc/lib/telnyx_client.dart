@@ -2872,7 +2872,13 @@ class TelnyxClient {
   /// [connectWithToken] and have a `notificationToken` provided in the config.
   /// It sends a request to the Telnyx backend to stop sending push notifications
   /// to the associated device token.
-  void disablePushNotifications() {
+  ///
+  /// The request names the push environment of the registration to remove.
+  /// It defaults to the environment that login sends: the config's
+  /// `pushNotificationEnvironment`, else `debug` or `production` from the
+  /// build mode. Pass [pushNotificationEnvironment] to remove a registration
+  /// of the same token in another environment.
+  void disablePushNotifications({String? pushNotificationEnvironment}) {
     final config = _storedCredentialConfig ?? _storedTokenConfig;
     if (config != null && config.notificationToken != null) {
       final uuid = const Uuid().v4();
@@ -2885,6 +2891,9 @@ class TelnyxClient {
               defaultTargetPlatform == TargetPlatform.android
                   ? 'android'
                   : 'ios',
+          pushNotificationEnvironment: pushNotificationEnvironment ??
+              config.pushNotificationEnvironment ??
+              (kDebugMode ? 'debug' : 'production'),
         ),
       );
       final disablePushMessage = DisablePushMessage(
