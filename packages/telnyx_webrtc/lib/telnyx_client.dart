@@ -71,6 +71,7 @@ import 'package:telnyx_webrtc/src/recovery/recovery_signaling.dart';
 import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/services/request_timeout_tracker.dart';
 import 'package:telnyx_webrtc/services/signaling_health_monitor.dart';
+import 'package:telnyx_webrtc/utils/v2_session_timeline.dart';
 import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 
 /// Callback for when the socket receives a message
@@ -2047,6 +2048,34 @@ class TelnyxClient {
   bool get reportingCustomIceServers =>
       (_storedCredentialConfig ?? _storedTokenConfig)?.iceServers?.isNotEmpty ==
       true;
+  /// V2 Call Report connect chain start (JS SessionTelemetry): the first
+  /// connect reports `sdk_creation_started` with the SDK options and the
+  /// redacted client options; every connect opens a `session_timings` chain.
+  /// Telemetry never breaks the connect.
+  void _reportV2ConnectStarted(Config config) {
+    try {
+      final iceServers = ice_resolver.resolveEffectiveIceServers(
+        configIceServers: config.iceServers,
+        serverConfig: config.serverConfiguration,
+        defaultServerConfig: _serverConfiguration,
+      );
+      callReportV2Owner
+        ..sdkCreationStarted(
+          v2SdkOptions(
+            config,
+            iceServers,
+            pushProvider:
+                defaultTargetPlatform == TargetPlatform.iOS ? 'apns' : 'fcm',
+          ),
+          v2RawClientOptions(v2ClientOptionsOf(config)),
+        )
+        ..connectCalled();
+    } catch (error) {
+      GlobalLogger(onReport: callReportV2Owner.consoleLog)
+          .d('V2 sdk_creation_started skipped: $error');
+    }
+  }
+
   List<TxIceServer> _getEffectiveIceServers() {
     final config = _storedCredentialConfig ?? _storedTokenConfig;
     return ice_resolver.resolveEffectiveIceServers(
@@ -3482,6 +3511,7 @@ class TelnyxClient {
     // Store current config for potential fallback
     _currentConfig = tokenConfig;
     _applyStructuredConfig(tokenConfig);
+    _reportV2ConnectStarted(tokenConfig);
     // Auto-load the cold-start recovery marker so reattach can fire after REGED
     // without the app calling readRecoveryMarkerAtStartup manually (VSDK-418).
     unawaited(_ensureStartupRecoveryMarkerLoaded());
@@ -3552,6 +3582,7 @@ class TelnyxClient {
     // Store current config for potential fallback
     _currentConfig = credentialConfig;
     _applyStructuredConfig(credentialConfig);
+    _reportV2ConnectStarted(credentialConfig);
     // Auto-load the cold-start recovery marker so reattach can fire after REGED
     // without the app calling readRecoveryMarkerAtStartup manually (VSDK-418).
     unawaited(_ensureStartupRecoveryMarkerLoaded());
@@ -4206,10 +4237,12 @@ class TelnyxClient {
     bool reconnection = false,
     LogLevel logLevel = LogLevel.none,
   }) async {
-    callReportV2Owner.configureAnonymous(
-      targetType: targetType,
-      targetId: targetId,
-    );
+    callReportV2Owner
+      ..configureAnonymous(
+        targetType: targetType,
+        targetId: targetId,
+      )
+      ..connectCalled();
     // Validate conversationId if provided
     if (conversationId != null && conversationId.trim().isEmpty) {
       throw ArgumentError('conversationId cannot be empty when provided');

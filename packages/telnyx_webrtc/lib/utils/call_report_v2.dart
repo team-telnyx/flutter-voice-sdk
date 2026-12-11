@@ -10,6 +10,7 @@ import 'package:telnyx_webrtc/model/call_state.dart';
 import 'package:telnyx_webrtc/model/call_termination_reason.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error.dart';
 import 'package:telnyx_webrtc/model/telnyx_warning.dart';
+import 'package:telnyx_webrtc/utils/v2_session_timeline.dart';
 import 'package:uuid/uuid.dart';
 export 'package:telnyx_kmp/telnyx_kmp.dart'
     show
@@ -404,6 +405,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         _enabled = options.enabled && !kIsWeb {
     if (!_enabled) return;
     final construction = Stopwatch()..start();
+    _creationStartedAt = DateTime.now().toUtc();
     // A failed configuration parks this owner instead of leaving a poisoned
     // future behind: the reporting sink is unavailable, so later facts are
     // rejected locally and the error is consumed exactly once.
@@ -427,6 +429,10 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       _binding!.addObserver(this);
     } catch (_) {}
     construction.stop();
+    _timeline = V2SessionTimeline(
+      _hostEvent,
+      creationStartedAt: _creationStartedAt!.millisecondsSinceEpoch,
+    )..created();
     // The environment is resolved from the signaling host at construction,
     // but a host application may still replace it through setEnvironment
     // before it registers (the demo picks DEV after constructing the client).
@@ -484,7 +490,41 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   WidgetsBinding? _binding;
   int droppedIngress = 0, rejectedOperations = 0;
   String _loginType, _environment;
-  TelnyxV2Fact? _pendingSdkCreated;
+  TelnyxV2Fact? _pendingSdkCreated, _pendingSdkCreationStarted;
+  DateTime? _creationStartedAt;
+  V2SessionTimeline? _timeline;
+  bool _sdkCreationStartedSent = false;
+
+  /// JS session events the bridge never synthesizes (Android only).
+  void _hostEvent(String event, Map<String, Object?> payload) {
+    if (!hostEventFacts || !enabled) return;
+    _submit(TelnyxV2Fact.hostEvent(event, payload));
+  }
+
+  /// JS `sdk_creation_started` (order 1, before `sdk_created`): the SDK
+  /// options and the redacted client options, once per owner, stamped with
+  /// the owner's construction start. Flutter only learns the options at the
+  /// first connect, so the fact is held with `sdk_created` when that is
+  /// still pending and leaves first.
+  void sdkCreationStarted(
+    Map<String, Object?> options,
+    Map<String, Object?> rawClientOptions,
+  ) {
+    if (_sdkCreationStartedSent || !hostEventFacts || !enabled) return;
+    _sdkCreationStartedSent = true;
+    final fact = TelnyxV2Fact.hostEvent('sdk_creation_started', {
+      'options': options,
+      'raw_client_options': rawClientOptions,
+    }).at((_creationStartedAt ?? DateTime.now().toUtc()).toIso8601String());
+    if (_pendingSdkCreated != null) {
+      _pendingSdkCreationStarted = fact;
+    } else {
+      _submit(fact);
+    }
+  }
+
+  /// A connect (or reconnect) chain starts: JS `_ensureChain`.
+  void connectCalled() => _timeline?.connectCalled();
 
   /// Submits the held `sdk_created` fact exactly once, onto the client the
   /// environment settled on. Called when the environment is replaced by
@@ -493,8 +533,10 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   Future<void> _flushSdkCreated(TelnyxV2Client client) async {
     final created = _pendingSdkCreated;
     if (created == null) return;
+    final started = _pendingSdkCreationStarted;
     _pendingSdkCreated = null;
-    await client.submit([created]);
+    _pendingSdkCreationStarted = null;
+    await client.submit([if (started != null) started, created]);
   }
 
   CallReportV2Call beginCall(
@@ -1081,8 +1123,15 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     });
   }
 
-  void socketStarting(String url) => _submit(TelnyxV2Fact.socketStarting(url));
-  void socketOpened(String url) => _submit(TelnyxV2Fact.socketOpened(url));
+  void socketStarting(String url) {
+    _submit(TelnyxV2Fact.socketStarting(url));
+    _timeline?.socketStarting();
+  }
+
+  void socketOpened(String url) {
+    _submit(TelnyxV2Fact.socketOpened(url));
+    _timeline?.socketOpened();
+  }
   void socketClosed({
     int? code,
     String? reason,
@@ -1179,6 +1228,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       // Structural admission only: KMP retains semantic validation and sanitization.
       final decoded = jsonDecode(frame);
       if (decoded is Map<String, dynamic>) {
+        _timeline?.frame(decoded, outbound: outbound);
         // Gap #7: the KMP sanitizer only knows credential keys, so the push
         // device token is redacted here, in the telemetry copy only.
         final cleaned = _withoutPushDeviceToken(decoded);
@@ -1220,7 +1270,11 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     return value;
   }
 
-  void clientReady() => _submit(TelnyxV2Fact.clientReady());
+  void clientReady() {
+    _submit(TelnyxV2Fact.clientReady());
+    // JS: right after each client_ready, the connect chain's step times.
+    _timeline?.clientReady();
+  }
   void gateway(String state) => _submit(TelnyxV2Fact.gateway(state));
 
   void signalingContext(

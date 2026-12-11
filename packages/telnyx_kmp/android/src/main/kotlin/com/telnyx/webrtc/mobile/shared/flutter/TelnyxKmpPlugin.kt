@@ -150,6 +150,8 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 connectionType = value.textOrNull("connection_type"), timestamp = timestamp))
             "mediaPermission" -> mediaPermission(value, timestamp)
             "socketFailed" -> socketFailed(value, timestamp)
+            "hostEvent" -> strictHostEvent(value.string("event"), value.stringOrNull("call_handle"),
+                value.string("payload"), timestamp)
             "pushNotification" -> nativePush("push_notification", PushNotificationPayload.serializer(), PushNotificationPayload(
                 value.string("stage"), value.string("observationSource"), value.pushContext(), value.stringOrNull("outcome"),
                 value.stringOrNull("reason"), value.numberOrNull("durationMs"), value.stringOrNull("appState"),
@@ -215,6 +217,33 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun utf8Bytes(vararg parts: String?): Int = parts.sumOf { it?.encodeToByteArray()?.size ?: 0 }
+
+    /**
+     * JS events the 0.2.10 bridge never synthesizes (no V2BridgeFacts factory and no
+     * bridge-derived equivalent). The host sends the JS-shaped payload and it is decoded with
+     * the strict contract codec (unknown keys, missing required fields or wrong types throw),
+     * so the host cannot widen the wire contract. Same allowlist as the React Native bridge
+     * (#187). call_timings is the only call-scoped one and must name its call; the session
+     * events must not.
+     */
+    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+    private val strictHostEvents: Map<String, (JsonObject) -> EventPayload> = mapOf(
+        "sdk_creation_started" to { EventPayload.SdkCreationStarted(V2Json.codec.decodeFromJsonElement(SdkCreationStartedPayload.serializer(), it)) },
+        "session_timings" to { EventPayload.SessionTimings(V2Json.codec.decodeFromJsonElement(SessionTimingsPayload.serializer(), it)) },
+        "gateway_check_started" to { EventPayload.GatewayCheckStarted(V2Json.codec.decodeFromJsonElement(GatewayCheckStartedPayload.serializer(), it)) },
+        "gateway_check_succeeded" to { EventPayload.GatewayCheckSucceeded(V2Json.codec.decodeFromJsonElement(GatewayCheckSucceededPayload.serializer(), it)) },
+        "gateway_check_failed" to { EventPayload.GatewayCheckFailed(V2Json.codec.decodeFromJsonElement(GatewayCheckFailedPayload.serializer(), it)) },
+        "call_timings" to { EventPayload.CallTimings(V2Json.codec.decodeFromJsonElement(CallTimingsPayload.serializer(), it)) },
+    )
+
+    private fun strictHostEvent(event: String, callHandle: String?, payload: String, timestamp: String?): V2BridgeFact {
+        val build = strictHostEvents[event] ?: error("Unsupported V2 host event")
+        require((event == "call_timings") == (callHandle != null)) { "Host event scope mismatch" }
+        val bytes = payload.encodeToByteArray().size
+        require(bytes <= 16 * 1024) { "Host event too large" }
+        val json = Json.parseToJsonElement(payload) as? JsonObject ?: error("Host event payload must be an object")
+        return hostEvent(build(json), callHandle, timestamp, bytes)
+    }
 
     @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
     private fun hostEvent(payload: EventPayload, handle: String?, timestamp: String?, encodedBytes: Int): V2BridgeFact =

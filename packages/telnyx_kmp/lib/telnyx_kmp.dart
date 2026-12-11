@@ -384,6 +384,22 @@ final class TelnyxV2Fact {
     return bounded.isEmpty ? null : bounded;
   }
 
+  /// A JS session event the KMP 0.2.10 bridge never synthesizes
+  /// (`sdk_creation_started`, `session_timings`, `gateway_check_*`): the
+  /// JS-shaped [payload] travels as JSON and the Android plugin decodes it with
+  /// the strict contract codec. Android only.
+  factory TelnyxV2Fact.hostEvent(
+    String event,
+    Map<String, Object?> payload, {
+    String? callHandle,
+  }) =>
+      TelnyxV2Fact._({
+        'type': 'hostEvent',
+        'event': event,
+        if (callHandle != null) 'call_handle': callHandle,
+        'payload': jsonEncode(payload),
+        'timestamp': _time(),
+      });
   factory TelnyxV2Fact.sdkCreated(double durationMs, {String? timestamp}) =>
       TelnyxV2Fact._({
         'type': 'sdkCreated',
