@@ -1180,6 +1180,7 @@ class Peer {
         getUserMediaOverride ?? navigator.mediaDevices.getUserMedia;
     try {
       final MediaStream stream = await getUserMedia(mediaConstraints);
+      _observeV2LocalStream(stream);
       _reportMediaPermission(
         callId ?? currentSession?.sid,
         mediaConstraints,
@@ -1264,6 +1265,7 @@ class Peer {
         case MediaRecoveryResult.resumed:
           try {
             final MediaStream stream = await getUserMedia(mediaConstraints);
+            _observeV2LocalStream(stream);
             _reportMediaPermission(
               callId,
               mediaConstraints,
@@ -1339,6 +1341,7 @@ class Peer {
     };
     _v2PeerConfiguration = v2PeerConfigurationFor(rtcConfiguration);
     _v2RemoteAudioTrack = null;
+    _v2RemoteAudioReadyState = null;
     _v2Transceivers = null;
     if (media != 'data') {
       // Run both operations in parallel since they are independent
@@ -1407,9 +1410,10 @@ class Peer {
         case 'plan-b':
           peerConnection?.onAddStream = (MediaStream stream) {
             _markV2Timing(callId, 'first_remote_track_ms');
-            _v2RemoteAudioTrack ??= stream.getAudioTracks().isEmpty
-                ? null
-                : stream.getAudioTracks().first;
+            final remoteTracks = stream.getAudioTracks();
+            if (remoteTracks.isNotEmpty) {
+              _trackV2RemoteAudioTrack(remoteTracks.first);
+            }
             onAddRemoteStream?.call(newSession, stream);
             _remoteStreams.add(stream);
           };
@@ -1422,7 +1426,7 @@ class Peer {
               onAddRemoteStream?.call(newSession, event.streams[0]);
             } else if (event.track.kind == 'audio') {
               _markV2Timing(callId, 'first_remote_track_ms');
-              _v2RemoteAudioTrack ??= event.track;
+              _trackV2RemoteAudioTrack(event.track);
               onAddRemoteStream?.call(newSession, event.streams[0]);
             }
           };
@@ -2154,6 +2158,21 @@ class Peer {
     _v2CallId = _v2CallId ?? binding.callId;
   }
 
+  /// Test seam: bind the local media stream as the SDK does in
+  /// [_createSession] (the ready-state observation itself runs in
+  /// [createStream]).
+  @visibleForTesting
+  void bindV2LocalStreamForTest(MediaStream stream) {
+    _localStream = stream;
+  }
+
+  /// Test seam: track the remote audio track as the SDK does in
+  /// [onTrack] / [onAddStream].
+  @visibleForTesting
+  void trackV2RemoteAudioTrackForTest(MediaStreamTrack track) {
+    _trackV2RemoteAudioTrack(track);
+  }
+
   /// Records one call timing mark directly on the V2 report binding, measured
   /// against the LatencyTracker call start (kept for calls whose tracking
   /// already completed), so marks that fire after [LatencyTracker]
@@ -2187,6 +2206,51 @@ class Peer {
 
   /// The remote audio track observed on the call, for the audio extra.
   MediaStreamTrack? _v2RemoteAudioTrack;
+
+  /// The W3C readyState of the tracked tracks, observed by the SDK:
+  /// flutter_webrtc exposes no readyState getter, so a track is "live" from
+  /// creation until its onEnded fires or the SDK stops it, then "ended".
+  String? _v2LocalAudioReadyState;
+  String? _v2RemoteAudioReadyState;
+
+  /// Starts the ready-state observation of the local microphone track: the
+  /// observation itself must never affect call behavior.
+  void _observeV2LocalStream(MediaStream stream) {
+    try {
+      final tracks = stream.getAudioTracks();
+      if (tracks.isNotEmpty) _observeV2LocalTrack(tracks.first);
+    } catch (_) {
+      /* Best-effort observation must not affect call behavior. */
+    }
+  }
+
+  /// Marks the track live and flips the tracked ready state to "ended" when
+  /// the platform fires onEnded (or the SDK stops the track itself).
+  void _observeV2LocalTrack(MediaStreamTrack track) {
+    _v2LocalAudioReadyState = 'live';
+    track.onEnded = () => _v2LocalAudioReadyState = 'ended';
+  }
+
+  void _observeV2RemoteTrack(MediaStreamTrack track) {
+    _v2RemoteAudioReadyState = 'live';
+    track.onEnded = () => _v2RemoteAudioReadyState = 'ended';
+  }
+
+  /// Ends the tracked local track observation when the SDK stops the track
+  /// itself, mirroring the W3C `stop()` -> readyState "ended" semantics.
+  void _stopV2LocalTracks() {
+    _localStream?.getTracks().forEach((track) {
+      _v2LocalAudioReadyState = 'ended';
+      unawaited(track.stop());
+    });
+  }
+
+  /// Captures the remote audio track for the audio extra (from onTrack /
+  /// onAddStream): tracks its ready state and keeps the last track seen.
+  void _trackV2RemoteAudioTrack(MediaStreamTrack track) {
+    _observeV2RemoteTrack(track);
+    _v2RemoteAudioTrack ??= track;
+  }
 
   /// The transceivers fetched once per peer connection (identity is stable).
   List<RTCRtpTransceiver>? _v2Transceivers;
@@ -2261,7 +2325,11 @@ class Peer {
   Map<String, Object?>? _v2RemoteTrack() {
     final track = _v2RemoteAudioTrack;
     if (track == null) return null;
-    return {'enabled': track.enabled};
+    return {
+      'enabled': track.enabled,
+      if (_v2RemoteAudioReadyState != null)
+        'ready_state': _v2RemoteAudioReadyState,
+    };
   }
 
   Future<RTCRtpParameters?> _firstSenderParameters(
@@ -2697,6 +2765,7 @@ class Peer {
       'sending': _v2SendingState,
       'direction': transceiverFacts.direction,
       'input_settings': transceiverFacts.inputSettings,
+      'input_ready_state': _v2LocalAudioReadyState,
       'remote_track': transceiverFacts.remoteTrack,
       'requested_direction': transceiverFacts.requestedDirection,
       'codec_in': codecIn,
@@ -2818,9 +2887,7 @@ class Peer {
     await _callReportCollector?.stop();
 
     if (_localStream != null) {
-      _localStream!.getTracks().forEach((element) async {
-        await element.stop();
-      });
+      _stopV2LocalTracks();
       await _localStream!.dispose();
       _localStream = null;
     }
@@ -2838,9 +2905,7 @@ class Peer {
     _stopNegotiationTimer();
     _stopTrickleIceTimer();
 
-    _localStream?.getTracks().forEach((element) async {
-      await element.stop();
-    });
+    _stopV2LocalTracks();
     await _localStream?.dispose();
     _localStream = null;
     await stopStats(session.sid);
