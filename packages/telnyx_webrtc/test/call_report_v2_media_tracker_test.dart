@@ -248,6 +248,9 @@ void main() {
           ),
         ],
         'sdpSemantics': 'unified-plan',
+        'bundlePolicy': 'balanced',
+        'rtcpMuxPolicy': 'require',
+        'iceCandidatePoolSize': 0,
       });
       expect((config!['ice_servers'] as List).first, {
         'url': 'stun:stun.telnyx.com:3478',
@@ -258,7 +261,9 @@ void main() {
         'has_credential': true,
       });
       expect(config['sdp_semantics'], 'unified-plan');
-      expect(config.containsKey('bundle_policy'), isFalse);
+      expect(config['bundle_policy'], 'balanced');
+      expect(config['rtcp_mux_policy'], 'require');
+      expect(config['ice_candidate_pool_size'], 0.0);
       expect(config.containsKey('ice_transport_policy'), isFalse);
       // A forced-relay configuration carries its transport policy.
       final relay = v2PeerConfigurationFor(const {
@@ -266,6 +271,10 @@ void main() {
       });
       expect(relay!['ice_transport_policy'], 'relay');
       expect(relay.containsKey('ice_servers'), isFalse);
+      // Policies the SDK did not set stay absent.
+      expect(relay.containsKey('bundle_policy'), isFalse);
+      expect(relay.containsKey('rtcp_mux_policy'), isFalse);
+      expect(relay.containsKey('ice_candidate_pool_size'), isFalse);
     });
 
     test('v2RtpParametersFor reports only the values the platform gave', () {

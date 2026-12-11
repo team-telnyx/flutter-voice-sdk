@@ -85,7 +85,8 @@ const Map<RTCPeerConnectionState, String> peerConnectionStates = {
 /// Builds the contract-shaped peer configuration extra from the RTC
 /// configuration the SDK built. Only configuration the SDK set travels:
 /// server URLs and whether a credential exists (never the credential
-/// itself), the transport policy, and the SDP semantics.
+/// itself), the transport policy, the SDP semantics, and the peer-connection
+/// policies the SDK spells out in every configuration it builds.
 Map<String, Object?>? v2PeerConfigurationFor(Map<String, dynamic> config) {
   final servers = <Map<String, Object?>>[];
   final raw = config['iceServers'];
@@ -106,10 +107,16 @@ Map<String, Object?>? v2PeerConfigurationFor(Map<String, dynamic> config) {
   }
   final policy = config['iceTransportPolicy'];
   final semantics = config['sdpSemantics'];
+  final bundle = config['bundlePolicy'];
+  final rtcpMux = config['rtcpMuxPolicy'];
+  final poolSize = config['iceCandidatePoolSize'];
   final out = <String, Object?>{
     if (servers.isNotEmpty) 'ice_servers': servers,
     if (policy is String && policy.isNotEmpty) 'ice_transport_policy': policy,
     if (semantics is String && semantics.isNotEmpty) 'sdp_semantics': semantics,
+    if (bundle is String && bundle.isNotEmpty) 'bundle_policy': bundle,
+    if (rtcpMux is String && rtcpMux.isNotEmpty) 'rtcp_mux_policy': rtcpMux,
+    if (poolSize is num) 'ice_candidate_pool_size': poolSize.toDouble(),
   };
   return out.isEmpty ? null : out;
 }
@@ -350,9 +357,17 @@ class Peer {
     };
   }
 
-  /// Builds the ICE configuration based on the forceRelayCandidate setting
+  /// Builds the ICE configuration based on the forceRelayCandidate setting.
+  ///
+  /// The peer-connection policies are always spelled out: the values match
+  /// the libwebrtc defaults flutter_webrtc applies (balanced bundle,
+  /// required RTCP mux, empty candidate pool), so the configuration the SDK
+  /// reports is the configuration the PC really runs with.
   Map<String, dynamic> _buildIceConfiguration() {
-    final config = Map<String, dynamic>.from(_iceServers);
+    final config = Map<String, dynamic>.from(_iceServers)
+      ..['bundlePolicy'] = 'balanced'
+      ..['rtcpMuxPolicy'] = 'require'
+      ..['iceCandidatePoolSize'] = 0;
 
     if (_forceRelayCandidate) {
       // When forceRelayCandidate is enabled, only use TURN relay candidates

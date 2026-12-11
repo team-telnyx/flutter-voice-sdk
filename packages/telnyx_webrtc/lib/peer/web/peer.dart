@@ -193,9 +193,17 @@ class Peer {
     };
   }
 
-  /// Builds the ICE configuration based on the forceRelayCandidate setting
+  /// Builds the ICE configuration based on the forceRelayCandidate setting.
+  ///
+  /// The peer-connection policies are always spelled out: the values match
+  /// the libwebrtc defaults flutter_webrtc applies (balanced bundle,
+  /// required RTCP mux, empty candidate pool), so the configuration the SDK
+  /// reports is the configuration the PC really runs with.
   Map<String, dynamic> _buildIceConfiguration() {
-    final config = Map<String, dynamic>.from(_iceServers);
+    final config = Map<String, dynamic>.from(_iceServers)
+      ..['bundlePolicy'] = 'balanced'
+      ..['rtcpMuxPolicy'] = 'require'
+      ..['iceCandidatePoolSize'] = 0;
 
     if (_forceRelayCandidate) {
       // When forceRelayCandidate is enabled, only use TURN relay candidates
