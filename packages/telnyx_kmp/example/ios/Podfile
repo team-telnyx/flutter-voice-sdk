@@ -31,8 +31,8 @@ target 'Runner' do
   use_frameworks!
 
   # CocoaPods Trunk is read-only since 2026-12-02 (Trunk stops at 0.2.5); resolve
-  # TelnyxSharedModule 0.2.10 from the release podspec instead.
-  pod 'TelnyxSharedModule', :podspec => 'https://raw.githubusercontent.com/team-telnyx/telnyx-shared-module/0.2.10/TelnyxSharedModule.podspec'
+  # TelnyxSharedModule 0.2.12 from the release podspec instead.
+  pod 'TelnyxSharedModule', :podspec => 'https://raw.githubusercontent.com/team-telnyx/telnyx-shared-module/0.2.12/TelnyxSharedModule.podspec'
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do
