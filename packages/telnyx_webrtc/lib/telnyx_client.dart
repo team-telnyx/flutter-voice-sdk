@@ -2272,6 +2272,25 @@ class TelnyxClient {
     }
   }
 
+  /// Adopts the server's session id from a login (`logged in`) or gateway
+  /// state result, like JS 2.28.2 (`this.sessionid = response.sessid`) and
+  /// native Android (`onLoginSuccessful`). The locally generated id is only
+  /// a placeholder: a recovery login must present the server's session id
+  /// with `attach_call`, otherwise the server opens a new session, reattaches
+  /// nothing and the live call never recovers media (OVN-XPV-1 B4).
+  void _adoptServerSessionId(Map<dynamic, dynamic> serverResult) {
+    final serverSessid = serverResult['sessid'];
+    if (serverSessid is! String || serverSessid.isEmpty) return;
+    final params = serverResult['params'];
+    final isLogin = serverResult['message'] == 'logged in';
+    final isGatewayState = params is Map && params['state'] is String;
+    if (!isLogin && !isGatewayState) return;
+    if (sessid == serverSessid) return;
+    GlobalLogger(onReport: callReportV2Owner.consoleLog)
+        .i('Adopting server session id');
+    sessid = serverSessid;
+  }
+
   /// Reports whether the device currently has no network connectivity, used by
   /// [TxSocket] to classify an unannounced signaling socket close as
   /// `closed_by network` in the V2 Call Report (E4). Prefers a live
@@ -5606,6 +5625,7 @@ class TelnyxClient {
           final serverResult = messageJson['result'];
           if (serverResult is Map && serverResult['sessid'] is String) {
             _v2ServerSessionId = serverResult['sessid'] as String;
+            _adoptServerSessionId(serverResult);
             callReportV2Owner.signalingContext(
               _connectionGeneration,
               voiceSdkId,
