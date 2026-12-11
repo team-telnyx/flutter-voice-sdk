@@ -693,7 +693,12 @@ final class TelnyxV2Fact {
     if (payload.isEmpty) {
       throw ArgumentError('media_snapshot payload is empty');
     }
-    if (payload['changed'] is! List || (payload['changed'] as List).isEmpty) {
+    if (payload['changed'] is! List ||
+        ((payload['changed'] as List).isEmpty &&
+            payload['peer_connection_state'] == null)) {
+      // The peer connection state change is a typed record with an empty
+      // `changed` list, like the native bridge; anything else without a
+      // change marker is a bug.
       throw ArgumentError('media_snapshot.changed must be a non-empty list');
     }
     final json = jsonEncode(payload);
@@ -1286,6 +1291,30 @@ final class TelnyxV2Client {
         'serverSessionId': serverSessionId,
         'loginType': loginType,
       });
+
+  /// The platform's downstream bandwidth estimate in megabits per second,
+  /// exactly as the platform reported it; null when the platform has no
+  /// source (the observation stays absent, never estimated).
+  Future<double?> downlink() async {
+    try {
+      final value = await _invoke<double>('downlink');
+      return value;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The platform's microphone/camera permission states, exactly as the
+  /// platform reports them; null when the platform has no source.
+  Future<Map<String, Object?>?> permissions() async {
+    try {
+      final value = await _invoke<Object?>('permissions');
+      if (value is! Map) return null;
+      return value.cast<String, Object?>();
+    } catch (_) {
+      return null;
+    }
+  }
   Future<void> submit(List<TelnyxV2Fact> facts) {
     if (facts.length > 100) throw ArgumentError('V2 batch exceeds 100 facts');
     final values = facts.map((fact) => fact._value).toList(growable: false);

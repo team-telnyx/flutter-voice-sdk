@@ -2067,6 +2067,33 @@ class Peer {
               numbers['${source.key}.$key'] = number;
           });
         }
+        // JS pairs.*: the same per-pair counters summed over ALL candidate
+        // pairs, next to the selected pair's pair.* values.
+        const pairsSumKeys = {
+          'bytesSent': 'bytes_sent',
+          'bytesReceived': 'bytes_received',
+          'packetsSent': 'packets_sent',
+          'packetsReceived': 'packets_received',
+          'packetsDiscardedOnSend': 'packets_discarded_on_send',
+          'bytesDiscardedOnSend': 'bytes_discarded_on_send',
+          'requestsSent': 'requests_sent',
+          'requestsReceived': 'requests_received',
+          'responsesSent': 'responses_sent',
+          'responsesReceived': 'responses_received',
+          'consentRequestsSent': 'consent_requests_sent',
+        };
+        for (final report in reports) {
+          if (report.type != 'candidate-pair') continue;
+          report.values.forEach((key, value) {
+            final field = pairsSumKeys[key];
+            if (field == null) return;
+            final number =
+                value is num && value.isFinite ? value.toDouble() : null;
+            if (number == null) return;
+            final sumKey = 'pairs.$field';
+            numbers[sumKey] = (numbers[sumKey] ?? 0) + number;
+          });
+        }
         final intervalMs =
             _v2SampleClock.elapsedMilliseconds.clamp(1, 2147483647).toDouble();
         _v2SampleClock
@@ -2094,7 +2121,12 @@ class Peer {
           reports: reports,
           numbers: numbers,
         );
-      } catch (_) {/* Best-effort observation must not affect call behavior. */}
+      } catch (_) {
+        // The counter reaches the call_ended extra; the failed sample itself
+        // stays unreported.
+        _v2StatsFailures++;
+        /* Best-effort observation must not affect call behavior. */
+      }
     }();
     _v2StatsInFlight = operation;
     return operation.whenComplete(() {
@@ -2350,6 +2382,13 @@ class Peer {
       iceGatheringState: _v2IceGatheringStateName,
     );
   }
+
+  /// The call's final stats observation state, as the `call_ended` extra
+  /// reports it: whether the final getStats capture ran at the end of the
+  /// call and how many getStats observations failed during the call.
+  bool get v2FinalStatsAttempted => _v2FinalStats != null;
+  int get v2StatsFailures => _v2StatsFailures;
+  int _v2StatsFailures = 0;
 
   /// Builds an SDP candidate line from a stats candidate report when the
   /// required members are present; null otherwise.

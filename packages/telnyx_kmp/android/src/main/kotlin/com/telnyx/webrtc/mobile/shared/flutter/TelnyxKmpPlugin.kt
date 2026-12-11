@@ -130,6 +130,8 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 null
             }
             "capturedFrames" -> client.capturedFrames()
+            "downlink" -> downlinkKbps()
+            "permissions" -> permissions()
             "nextLogin" -> client.nextLogin(args["resumeSessionId"] as? String, args.string("rpcId"))
             "suspend" -> { telemetrySuspended.set(true); client.suspendTelemetry(); null }
             "resume" -> { telemetrySuspended.set(false); client.resumeTelemetry(); null }
@@ -346,6 +348,39 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val inputCount = synchronized(deviceLock) { deviceInventory?.count { it.input }?.toDouble() }
         return V2BridgeFacts.hostEventForCall("input_device_changed",
             deviceJson("call-microphone", "microphone", inputCount, initial), handle, deviceTimestamp())
+    }
+
+    /**
+     * JS sdk_created permissions: exactly what the platform reports —
+     * granted or denied; the not-yet-asked state is not distinguishable
+     * through checkSelfPermission, so it never invents one.
+     */
+    private fun permissions(): Map<String, String> {
+        val context = appContext ?: error("No app context")
+        fun state(permission: String): String =
+            if (context.checkSelfPermission(permission) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) "granted" else "denied"
+        return mapOf(
+            "microphone_permission" to state(android.Manifest.permission.RECORD_AUDIO),
+            "camera_permission" to state(android.Manifest.permission.CAMERA),
+        )
+    }
+
+    /**
+     * The platform's downstream bandwidth estimate, as
+     * NetworkCapabilities.linkDownstreamBandwidthKbps / 1000; null when the
+     * platform has no value.
+     */
+    private fun downlinkKbps(): Double? {
+        val context = appContext ?: return null
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return null
+        return manager.allNetworks.firstNotNullOfOrNull { network ->
+            val capabilities = manager.getNetworkCapabilities(network)
+            val kbps = capabilities?.linkDownstreamBandwidthKbps ?: 0
+            if (kbps > 0) kbps / 1000.0 else null
+        }
     }
 
     /** One submit per fact so one stale call handle cannot lose the rest of the observation. */

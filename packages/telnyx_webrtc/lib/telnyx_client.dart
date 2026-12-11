@@ -2043,6 +2043,11 @@ class TelnyxClient {
   /// 2. ICE servers from serverConfiguration (webRTCIceServers property)
   /// 3. Default ICE servers from serverConfiguration
   int get reportingIceServersCount => _getEffectiveIceServers().length;
+
+  /// The effective ICE servers the calls of this client use (defaults
+  /// included), as the V2 `call_started` extra reports them.
+  List<TxIceServer> get effectiveIceServers => _getEffectiveIceServers();
+
   bool get reportingCustomIceServers =>
       (_storedCredentialConfig ?? _storedTokenConfig)?.iceServers?.isNotEmpty ==
       true;
@@ -3041,6 +3046,9 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
+    // JS login_started: the shared bridge derives the login timing from the
+    // frame that is about to be sent (a decline login resumes nothing).
+    callReportV2Owner.nextLogin(null, uuid);
     txSocket.send(jsonLoginMessage);
 
     // Disconnect after sending the decline login message. The decline is
@@ -3142,6 +3150,9 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
+    // JS login_started: the shared bridge derives the login timing from the
+    // frame that is about to be sent (a decline login resumes nothing).
+    callReportV2Owner.nextLogin(null, uuid);
     txSocket.send(jsonLoginMessage);
 
     // Disconnect after sending the decline login message, after a bounded V2
@@ -3972,6 +3983,9 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
+    // JS login_started: the shared bridge derives the login timing (and the
+    // resume correlation) from the frame that is about to be sent.
+    callReportV2Owner.nextLogin(reattach ? sessid : null, uuid);
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
@@ -4382,6 +4396,8 @@ class TelnyxClient {
       ..reportingPreferredCodecs = preferredCodecs
       ..reportingCustomHeaders = Map.from(customHeaders);
     inviteCall.reportingTrickleIce = useTrickleIce;
+    inviteCall.reportingMutedMicOnStart = mutedMicOnStart;
+    inviteCall.reportingDebug = debug;
     inviteCall.callId = const Uuid().v4();
     final base64State = base64.encode(utf8.encode(clientState));
     updateCall(inviteCall);
@@ -4534,6 +4550,8 @@ class TelnyxClient {
         ..reportingDestinationNumber = invite.calleeIdNumber;
     }
     answerCall
+      ..reportingMutedMicOnStart = mutedMicOnStart
+      ..reportingDebug = debug
       ..callId = invite.callID
       ..sessionCallerName = callerName
       ..sessionCallerNumber = callerNumber
@@ -5745,7 +5763,7 @@ class TelnyxClient {
               final observedGateway =
                   stateMessage.resultParams?.stateParams?.state;
               if (observedGateway != null)
-                callReportV2Owner.gateway(observedGateway);
+                callReportV2Owner.gateway(observedGateway, source: 'result');
               switch (stateMessage.resultParams?.stateParams?.state) {
                 case GatewayState.reged:
                   {

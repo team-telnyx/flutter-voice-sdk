@@ -1,6 +1,7 @@
 import Flutter
 import Foundation
 import CoreFoundation
+import AVFoundation
 import TelnyxSharedModule
 
 /// Bounded serialization of channel calls; native KMP registry survives engine detach.
@@ -74,6 +75,8 @@ public final class TelnyxKmpPlugin: NSObject, FlutterPlugin {
             try await client.submit(facts: records.map(withPayloadFact))
         case "nextLogin":
             try await client.nextLogin(resumeSessionId: args["resumeSessionId"] as? String, rpcId: try string(args, "rpcId"))
+        case "permissions":
+            return permissions()
         case "capturedFrames": return try await client.capturedFrames()
         case "suspend": try await client.suspendTelemetry()
         case "resume": try await client.resumeTelemetry()
@@ -229,6 +232,26 @@ public final class TelnyxKmpPlugin: NSObject, FlutterPlugin {
               let json = String(data: data, encoding: .utf8) else { throw InvalidInput() }
         return json
     }
+    /// The platform's microphone/camera permission states, exactly as the
+    /// platform reports them (prompt when not yet asked).
+    private func permissions() -> [String: String] {
+        var out: [String: String] = [:]
+        switch AVAudioSession.sharedInstance().recordPermission {
+        case .granted: out["microphone_permission"] = "granted"
+        case .denied: out["microphone_permission"] = "denied"
+        case .undetermined: out["microphone_permission"] = "prompt"
+        default: break
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .authorized: out["camera_permission"] = "granted"
+        case .denied, .restricted: out["camera_permission"] = "denied"
+        case .notDetermined: out["camera_permission"] = "prompt"
+        default: break
+        }
+        return out
+    }
+
     private func pushContext(from record: [String: Any]) throws -> [String: Any]? {
         guard let context = record["push"] as? [String: Any] else { return nil }
         func bounded(_ key: String, _ max: Int) throws -> String? {

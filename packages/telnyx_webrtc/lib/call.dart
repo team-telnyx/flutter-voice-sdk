@@ -259,6 +259,10 @@ class Call {
           termination: termination,
           initiator: initiator,
           timestamp: timestamp,
+          extra: {
+            'final_stats': peerConnection?.v2FinalStatsAttempted ?? false,
+            'stats_failures': peerConnection?.v2StatsFailures ?? 0,
+          },
         );
       }();
 
@@ -345,6 +349,8 @@ class Call {
   String? reportingCallerNumber;
   String? reportingCallerName;
   String? reportingDestinationNumber;
+  bool reportingMutedMicOnStart = false;
+  bool reportingDebug = false;
 
   String? get callId => _callId;
   set callId(String? value) {
@@ -379,7 +385,44 @@ class Call {
           .where((name) => name.isNotEmpty)
           .toList(),
       customHeaderNames: headers.where((name) => name.isNotEmpty).toList(),
+      iceServers: _txClient.effectiveIceServers,
+      rawCallOptions: _v2RawCallOptions(outbound, headers),
     );
+  }
+
+  /// The options object the app passed to `newInvite`/`acceptCall`, in the
+  /// JS/native camelCase vocabulary, exactly as received: only the keys the
+  /// app really set travel, and never credentials or tokens.
+  Map<String, Object?> _v2RawCallOptions(
+      bool outbound, Iterable<String> headers) {
+    final options = <String, Object?>{
+      if (sessionCallerName.isNotEmpty) 'callerName': sessionCallerName,
+      if (sessionCallerNumber.isNotEmpty) 'callerNumber': sessionCallerNumber,
+      if (outbound && sessionDestinationNumber.isNotEmpty)
+        'destinationNumber': sessionDestinationNumber,
+      if (sessionClientState.isNotEmpty) 'clientState': sessionClientState,
+      if (headers.isNotEmpty)
+        'customHeaders': [
+          for (final name in headers)
+            {
+              'name': name,
+              'value':
+                  (outbound ? customHeaders : reportingCustomHeaders)[name],
+            },
+        ],
+      'debug': reportingDebug,
+      if (outbound) 'mutedMicOnStart': reportingMutedMicOnStart,
+      'useTrickleIce': reportingTrickleIce,
+    };
+    final preferred = reportingPreferredCodecs
+        ?.map((codec) => codec.mimeType)
+        .whereType<String>()
+        .where((name) => name.isNotEmpty)
+        .toList();
+    if (preferred != null && preferred.isNotEmpty) {
+      options['preferredCodecs'] = preferred;
+    }
+    return options;
   }
 
   /// The call ID of a previous (pre-restart) call that this call was recovered

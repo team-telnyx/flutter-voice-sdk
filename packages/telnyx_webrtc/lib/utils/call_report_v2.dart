@@ -5,12 +5,14 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
 import 'package:telnyx_kmp/telnyx_kmp.dart';
 import 'package:telnyx_webrtc/config.dart';
 import 'package:telnyx_webrtc/model/call_state.dart';
 import 'package:telnyx_webrtc/model/call_termination_reason.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error.dart';
 import 'package:telnyx_webrtc/model/telnyx_warning.dart';
+import 'package:telnyx_webrtc/model/tx_ice_server.dart';
 import 'package:telnyx_webrtc/utils/v2_session_timeline.dart';
 import 'package:uuid/uuid.dart';
 export 'package:telnyx_kmp/telnyx_kmp.dart'
@@ -461,6 +463,7 @@ final class CallReportV2Call {
     String? initiator,
     String? timestamp,
     String? lastStateWire,
+    Map<String, Object?>? extra,
   }) {
     if (!valid) return;
     final eventTimestamp =
@@ -499,7 +502,7 @@ final class CallReportV2Call {
           sipReason: termination?.sipReason,
           initiator: initiator,
           timestamp: eventTimestamp,
-        ),
+        ).withPayload(extra: extra),
       ]);
       if (identical(owner._calls[callId], this)) owner._calls.remove(callId);
     }, critical: true);
@@ -892,7 +895,117 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     _pendingSdkCreated = TelnyxV2Fact.sdkCreated(
       construction.elapsedMicroseconds / 1000,
     );
+    _sdkCreatedEnrichment = _enrichSdkCreated();
+    unawaited(_sdkCreatedEnrichment!);
   }
+
+  /// Test seam: the in-flight sdk_created enrichment, if any.
+  @visibleForTesting
+  Future<void>? get sdkCreatedEnrichmentForTest => _sdkCreatedEnrichment;
+  Future<void>? _sdkCreatedEnrichment;
+
+  /// JS sdk_created extra: the devices the platform reported, the permission
+  /// states and the negotiated RTP capabilities, gathered asynchronously once.
+  /// Whatever the platform did not report before the fact leaves stays absent.
+  Future<void> _enrichSdkCreated() async {
+    TelnyxV2Client? client;
+    try {
+      client = await _client;
+    } catch (_) {
+      return; // a parked owner reports nothing
+    }
+    if (client == null || _closed || _captureOnly) return;
+    List<Map<String, Object?>>? devices;
+    Map<String, Object?>? permissions;
+    Map<String, Object?>? rtpCapabilities;
+    try {
+      devices = await _enumerateDevices();
+    } catch (_) {/* keep the observation absent */}
+    try {
+      permissions = await client.permissions();
+    } catch (_) {/* keep the observation absent */}
+    try {
+      rtpCapabilities = await _rtpCapabilities();
+    } catch (_) {/* keep the observation absent */}
+    final fact = _pendingSdkCreated;
+    if (fact == null) return; // already flushed: the observation stays absent
+    final extra = <String, Object?>{
+      if (devices != null && devices.isNotEmpty) 'devices': devices,
+      if (permissions != null && permissions.isNotEmpty) ...permissions,
+      if (rtpCapabilities != null && rtpCapabilities.isNotEmpty)
+        'rtp_capabilities': rtpCapabilities,
+    };
+    if (extra.isEmpty) return;
+    _pendingSdkCreated = fact.withPayload(extra: extra);
+  }
+
+  static Future<List<Map<String, Object?>>?> _enumerateDevices() async {
+    try {
+      final devices = await webrtc.navigator.mediaDevices.enumerateDevices();
+      return devices
+          .take(64)
+          .map((device) => {
+                'device_id': device.deviceId,
+                'kind': device.kind,
+                if (device.label.isNotEmpty) 'label': device.label,
+                if ((device.groupId ?? '').isNotEmpty)
+                  'group_id': device.groupId,
+              })
+          .toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<Map<String, Object?>?> _rtpCapabilities() async {
+    try {
+      final audioSend = await webrtc.getRtpSenderCapabilities('audio');
+      final audioReceive = await webrtc.getRtpReceiverCapabilities('audio');
+      final videoSend = await webrtc.getRtpSenderCapabilities('video');
+      final videoReceive = await webrtc.getRtpReceiverCapabilities('video');
+      return {
+        'audio_send': _capabilitiesFor(audioSend),
+        'audio_receive': _capabilitiesFor(audioReceive),
+        'video_send': _capabilitiesFor(videoSend),
+        'video_receive': _capabilitiesFor(videoReceive),
+      }..removeWhere((key, value) => value == null);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Map<String, Object?>? _capabilitiesFor(
+      webrtc.RTCRtpCapabilities? capabilities) {
+    if (capabilities == null) return null;
+    final codecs = <Map<String, Object?>>[];
+    for (final codec in capabilities.codecs ?? const []) {
+      final mime = codec.mimeType;
+      final clockRate = codec.clockRate;
+      if (mime == null ||
+          mime.isEmpty ||
+          clockRate == null ||
+          !clockRate.isFinite) {
+        continue;
+      }
+      final fmtp = codec.sdpFmtpLine;
+      codecs.add({
+        'mime_type': mime,
+        'clock_rate': clockRate.toDouble(),
+        if (codec.channels != null) 'channels': codec.channels!.toDouble(),
+        if (fmtp != null && fmtp.isNotEmpty) 'sdp_fmtp_line': fmtp,
+      });
+    }
+    final extensions = <String>[];
+    for (final extension in capabilities.headerExtensions ?? const []) {
+      final uri = extension.uri;
+      if (uri != null && uri.isNotEmpty) extensions.add(uri);
+    }
+    return {
+      if (codecs.isNotEmpty) 'codecs': codecs,
+      if (extensions.isNotEmpty) 'header_extensions': extensions,
+    };
+  }
+
   final String sdkInstanceId;
   final bool _enabled, _consoleMirroring;
   final String? _nativeClientKey, _sdkVersion, _osVersion;
@@ -1032,6 +1145,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     String? destinationNumber,
     List<String>? preferredCodecs,
     List<String>? customHeaderNames,
+    List<TxIceServer>? iceServers,
+    Map<String, Object?>? rawCallOptions,
   }) {
     final timestamp = DateTime.now().toUtc().toIso8601String();
     final old = _calls[id];
@@ -1064,7 +1179,12 @@ final class CallReportV2Owner with WidgetsBindingObserver {
             destinationNumber: destinationNumber,
             preferredCodecs: preferredCodecs,
             customHeaderNames: customHeaderNames,
-          ).at(timestamp),
+          ).at(timestamp).withPayload(
+                fields: rawCallOptions == null || rawCallOptions.isEmpty
+                    ? null
+                    : {'raw_call_options': rawCallOptions},
+                extra: _iceServersExtra(iceServers),
+              ),
         ]);
       },
       critical: true,
@@ -1074,6 +1194,23 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       },
     );
     return call;
+  }
+
+  /// JS call_started extra: the effective ICE servers (url and whether a
+  /// credential exists, never the credential itself).
+  static Map<String, Object?>? _iceServersExtra(List<TxIceServer>? servers) {
+    if (servers == null || servers.isEmpty) return null;
+    final entries = <Map<String, Object?>>[];
+    for (final server in servers) {
+      final hasCredential =
+          server.credential != null || server.username != null;
+      for (final url in server.urls) {
+        if (url.isEmpty) continue;
+        entries.add({'url': url, 'has_credential': hasCredential});
+        if (entries.length >= 32) return {'ice_servers': entries};
+      }
+    }
+    return entries.isEmpty ? null : {'ice_servers': entries};
   }
 
   /// A recovery reattach replaces the live call segment (JS
@@ -1657,6 +1794,9 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     _timeline?.socketOpened();
   }
 
+  /// One signaling socket close observation. Like JS `CloseEvent.wasClean`,
+  /// the close is clean only when the peer sent close code 1000; anything
+  /// else (including a socket that never saw a close frame) is not clean.
   void socketClosed({
     int? code,
     String? reason,
@@ -1669,8 +1809,14 @@ final class CallReportV2Owner with WidgetsBindingObserver {
           reason: reason,
           failed: failed,
           byClient: byClient,
-        ),
+        ).withPayload(extra: {'was_clean': code == 1000}),
       );
+
+  /// Announces the login frame the SDK is about to send: [rpcId] is that
+  /// frame's JSON-RPC id and [resumeSessionId] the prior server session the
+  /// frame asks to resume (a first login has nothing to resume).
+  void nextLogin(String? resumeSessionId, String rpcId) =>
+      _enqueue((client) => client.nextLogin(resumeSessionId, rpcId));
 
   /// One connect attempt that failed before the socket opened (gap #2),
   /// like JS `socketEnded` without `openedAt`: `socket_failed` with
@@ -1729,12 +1875,39 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     bool initial = false,
     String? trigger,
   }) {
+    unawaited(_networkChanged(
+      networkType: networkType,
+      online: online,
+      initial: initial,
+      trigger: trigger,
+    ));
+  }
+
+  /// The platform's downstream estimate travels only when the platform really
+  /// reported one (Android: NetworkCapabilities.linkDownstreamBandwidthKbps).
+  Future<void> _networkChanged({
+    required String networkType,
+    required bool online,
+    required bool initial,
+    required String? trigger,
+  }) async {
+    double? downlinkMbps;
+    if (online) {
+      try {
+        final client = await _client;
+        downlinkMbps = await client?.downlink();
+      } catch (_) {
+        // The estimate stays absent when the platform has no source.
+      }
+    }
+    if (downlinkMbps != null && !downlinkMbps.isFinite) downlinkMbps = null;
     final timestamp = DateTime.now().toUtc().toIso8601String();
     TelnyxV2Fact make([String? handle]) => TelnyxV2Fact.networkChanged(
           networkType: networkType,
           online: online,
           initial: initial,
           trigger: trigger,
+          downlinkMbps: downlinkMbps,
           timestamp: timestamp,
           callHandle: handle,
         );
@@ -1809,7 +1982,13 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     _timeline?.clientReady();
   }
 
-  void gateway(String state) => _submit(TelnyxV2Fact.gateway(state));
+  /// One gateway registration state, with the source the state was observed
+  /// from (`result` for a gateway_state RPC answer) when known.
+  void gateway(String state, {String? source}) => _submit(
+        TelnyxV2Fact.gateway(state).withPayload(
+          extra: source == null || source.isEmpty ? null : {'source': source},
+        ),
+      );
 
   void signalingContext(
     int generation,
