@@ -61,7 +61,7 @@ void main() {
     await pump();
     // A queued capture-only observation must not extend the flush: nothing is
     // sent to the server while the queue drains into capture buffers.
-    client.callReportV2Owner.consoleLog('i', 'captured');
+    client.callReportV2Owner.consoleLog('info', 'captured');
     await pump();
     final result = <bool?>[];
     unawaited(client.awaitCallReportV2Flush().then(result.add));
@@ -86,7 +86,7 @@ void main() {
     final clock = _FakeClock();
     final client = _Client(const CallReportV2Options())..bindFakeWaitFor(clock);
     await pump();
-    client.callReportV2Owner.consoleLog('i', 'observation');
+    client.callReportV2Owner.consoleLog('info', 'observation');
     // Let the observation reach the telemetry transport before flushing.
     await pump();
     final result = <bool?>[];
@@ -107,7 +107,7 @@ void main() {
     final client = _Client(const CallReportV2Options())..bindFakeWaitFor(clock);
     await pump();
     hangSubmissions = true;
-    client.callReportV2Owner.consoleLog('i', 'stuck');
+    client.callReportV2Owner.consoleLog('info', 'stuck');
     await pump();
     final result = <bool?>[];
     unawaited(client.awaitCallReportV2Flush().then(result.add));
@@ -133,7 +133,7 @@ void main() {
     final client = _Client(const CallReportV2Options())..bindFakeWaitFor(clock);
     await pump();
     hangSubmissions = true;
-    client.callReportV2Owner.consoleLog('i', 'stuck');
+    client.callReportV2Owner.consoleLog('info', 'stuck');
     await pump();
     final result = <bool?>[];
     unawaited(

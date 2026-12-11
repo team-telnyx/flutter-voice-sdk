@@ -93,3 +93,17 @@ final client = TelnyxClient(
 Explicit pre-engine adoption additionally supplies `nativeClientKey`, `sdkInstanceId`,
 `osVersion` and `initialLoginType` matching the native slot. The native bootstrap must use the
 Flutter SDK flavor/version, not attempt to adopt an unrelated Android/iOS SDK instance.
+
+## Log forwarding caps
+
+Forwarded SDK log lines (`CallReportV2Owner.consoleLog`) leave as categorized `logs` events:
+levels map to the shared vocabulary (trace/verbose -> debug, debug, info, warn/warning -> warn,
+error) and only debug, info, warn and error lines are forwarded; the KMP `categorizeLog` derives
+the JS category (call/connection/ice/media/warning/error/general). Two caps apply before a line
+leaves:
+
+- **16 KiB per line.** Larger lines are skipped, never truncated.
+- **Rate cap: 50 lines/s, burst 100.** A token bucket admits lines; beyond it lines are dropped
+  and counted, and when the bucket refills one `V2 log rate cap: dropped N lines` info line
+  reports how many lines were dropped.
+

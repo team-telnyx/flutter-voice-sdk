@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart';
@@ -416,6 +417,55 @@ final class CallReportV2Call {
       if (!_valid || handle == null) return;
       await client.submit([make(handle).at(timestamp)]);
     }, critical: critical);
+  }
+}
+
+/// Token-bucket rate cap for forwarded log lines: 50 lines/s refill with a
+/// burst of 100. [admit] returns the number of dropped lines to summarize
+/// (negative when the line itself is dropped); the summary is emitted when
+/// the bucket refills, right before the line that consumed it.
+final class V2LogRateCap {
+  V2LogRateCap({this.capacity = 100, this.perSecond = 50})
+      : tokens = capacity;
+
+  final int capacity;
+  final int perSecond;
+
+  int tokens;
+  int _dropped = 0;
+  final Stopwatch _sinceRefill = Stopwatch();
+
+  /// Consumes one token. Returns -1 when the line is dropped, 0 when it is
+  /// admitted, or the count of lines dropped since the last summary when the
+  /// consuming token came from a refill.
+  int admit() {
+    _refill();
+    if (tokens <= 0) {
+      _dropped++;
+      return -1;
+    }
+    tokens--;
+    final dropped = _dropped;
+    _dropped = 0;
+    return dropped;
+  }
+
+  void _refill() {
+    if (tokens >= capacity) {
+      // A full bucket has nothing to refill; the clock restarts on the next
+      // consumption so stale elapsed time cannot overfill it.
+      _sinceRefill
+        ..stop()
+        ..reset();
+      return;
+    }
+    _sinceRefill.start();
+    final gained = _sinceRefill.elapsedMilliseconds * perSecond ~/ 1000;
+    if (gained <= 0) return;
+    tokens = math.min(capacity, tokens + gained);
+    _sinceRefill
+      ..reset()
+      ..start();
   }
 }
 
@@ -1091,12 +1141,51 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   void _submit(TelnyxV2Fact fact) =>
       _enqueue((client) => client.submit([fact]));
 
+  /// Forwards one SDK log line to the V2 report as one categorized `logs`
+  /// event (the KMP `categorizeLog` classes it like the JS categories
+  /// call/connection/ice/media/warning/error/general).
+  ///
+  /// Levels map to the KMP vocabulary — trace/verbose to debug, debug, info,
+  /// warn/warning to warn, error — and only debug/info/warn/error lines are
+  /// forwarded. Two caps apply before a line leaves:
+  ///
+  /// - a 16 KiB per-line size cap: oversized lines are skipped (they are
+  ///   never truncated), and
+  /// - a token-bucket rate cap of 50 lines/s with a burst of 100: lines
+  ///   beyond the bucket are dropped and counted, and when the bucket
+  ///   refills exactly one `V2 log rate cap: dropped N lines` info line
+  ///   reports how many lines were dropped.
   void consoleLog(String level, String message) {
     // Existing global utilities without an owning client are deliberately not broadcast.
     // Native shared sanitizer runs before either capture or telemetry delivery.
-    if (_consoleMirroring && utf8.encode(message).length <= 16 * 1024)
-      _submit(TelnyxV2Fact.consoleLog(level, message));
+    if (!_consoleMirroring) return;
+    final wireLevel = _logEntryLevels[level];
+    if (wireLevel == null) return;
+    if (utf8.encode(message).length > 16 * 1024) return;
+    final summary = logRateCap.admit();
+    if (summary < 0) return;
+    if (summary > 0) {
+      _submit(TelnyxV2Fact.logEntry(
+          'info', 'V2 log rate cap: dropped $summary lines'));
+    }
+    _submit(TelnyxV2Fact.logEntry(wireLevel, message));
   }
+
+  /// Wire vocabulary for forwarded log lines; unmapped levels are not
+  /// forwarded. `trace`/`verbose` collapse to `debug`, `warning` to `warn`.
+  static const Map<String, String> _logEntryLevels = {
+    'trace': 'debug',
+    'verbose': 'debug',
+    'debug': 'debug',
+    'info': 'info',
+    'warn': 'warn',
+    'warning': 'warn',
+    'error': 'error',
+  };
+
+  /// Test seam: the forwarded-line rate cap. Tests may replace it.
+  @visibleForTesting
+  V2LogRateCap logRateCap = V2LogRateCap();
 
   /// Forwards one structured SDK error to the V2 `error` family with the
   /// SDK's coded vocabulary. The fact is stamped with the owning call's own

@@ -426,7 +426,7 @@ void main() {
       // sdk_created waits for the environment to settle; this owner never
       // sets one and never logs in, so it stays held.
       expect(
-          facts.where((f) => f['type'] != 'consoleLog').map((f) => f['type']), [
+          facts.where((f) => f['type'] != 'logEntry').map((f) => f['type']), [
         'socketStarting',
         'socketOpened',
         'signalingFrame',
@@ -476,14 +476,16 @@ void main() {
         .where((a) => a['session'] == 'first')
         .expand((a) => a['facts'] as List)
         .cast<Map>()
-        .where((f) => f['type'] == 'consoleLog');
+        .where((f) => f['type'] == 'logEntry');
     final secondLogs = submitted
         .where((a) => a['session'] == 'second')
         .expand((a) => a['facts'] as List)
         .cast<Map>()
-        .where((f) => f['type'] == 'consoleLog');
+        .where((f) => f['type'] == 'logEntry');
     expect(firstLogs.map((f) => f['message']), ['first-client-only']);
+    expect(firstLogs.map((f) => f['level']), ['info']);
     expect(secondLogs.map((f) => f['message']), ['second-client-only']);
+    expect(secondLogs.map((f) => f['level']), ['warn']);
     first.shutdown();
     second.shutdown();
     await first.capturedFrames();
@@ -512,7 +514,7 @@ void main() {
         .expand((c) => (c.arguments as Map)['facts'] as List)
         .cast<Map>();
     expect(facts.where((f) => f['type'] == 'signalingFrame').length, 1);
-    expect(facts.where((f) => f['type'] == 'consoleLog'), isEmpty);
+    expect(facts.where((f) => f['type'] == 'logEntry'), isEmpty);
     owner.shutdown();
     await owner.capturedFrames();
   });
