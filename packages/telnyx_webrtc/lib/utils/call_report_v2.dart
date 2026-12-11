@@ -1121,20 +1121,37 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   /// and its recovery are emitted as their own facts, deduplicated by the
   /// caller. The [trigger] names the transition (`initial`, `offline`,
   /// `online`, `connection_change`) like the Android FIX4 capture.
+  /// B1: like a JS shared session event, a network change observed while
+  /// calls are live is reported once per active call, stamped with that
+  /// call (JS sender `_build` fan-out); with no live call it stays
+  /// session-wide. Bridges without host events keep the session-wide fact.
   void networkChanged({
     required String networkType,
     required bool online,
     bool initial = false,
     String? trigger,
-  }) =>
-      _submit(
-        TelnyxV2Fact.networkChanged(
+  }) {
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    TelnyxV2Fact make([String? handle]) => TelnyxV2Fact.networkChanged(
           networkType: networkType,
           online: online,
           initial: initial,
           trigger: trigger,
-        ),
-      );
+          timestamp: timestamp,
+          callHandle: handle,
+        );
+    final live = hostEventFacts
+        ? _calls.values.where((call) => call.valid).toList()
+        : const <CallReportV2Call>[];
+    if (live.isEmpty) {
+      _submit(make());
+      return;
+    }
+    for (final call in live) {
+      _submitAttributed(call, make);
+    }
+  }
+
   void signalingFrame(Object? frame, {required bool outbound}) {
     if (frame is! String) return;
     // KMP's conservative batch bound allows six escaped bytes per input UTF-8 byte.

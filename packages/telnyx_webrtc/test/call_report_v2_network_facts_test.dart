@@ -9,6 +9,7 @@ import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
+import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
 
 /// A signaling socket that connects without touching the network and records
@@ -115,5 +116,48 @@ void main() {
         networkFacts().map((f) => f['initial']).toList(), [true, false, false]);
     expect(networkFacts().map((f) => f['trigger']).toList(),
         ['initial', 'offline', 'online']);
+    expect(networkFacts().where((f) => f.containsKey('call_handle')), isEmpty,
+        reason: 'no live call: session-wide');
+  });
+
+  group('B1: a change during a call is stamped with each live call', () {
+    late CallReportV2Owner owner;
+    setUp(() {
+      owner = CallReportV2Owner(
+        'fixture',
+        const CallReportV2Options(captureOnly: true),
+      );
+    });
+    tearDown(() async {
+      owner.shutdown();
+      await owner.capturedFrames();
+    });
+
+    CallReportV2Call live(String id) => owner.beginCall(
+          id,
+          outbound: true,
+          iceServersCount: 0,
+          customIceServers: false,
+        );
+
+    test('one stamped copy per active call, none session-wide', () async {
+      live('a');
+      live('b');
+      owner.networkChanged(networkType: 'none', online: false, trigger: 'x');
+      await owner.capturedFrames();
+      final copies = networkFacts().toList();
+      expect(copies, hasLength(2));
+      expect(copies.map((f) => f['call_handle']), everyElement(isNotNull));
+      expect(copies.map((f) => f['trigger']).toSet(), {'x'});
+      expect(copies.first['timestamp'], copies.last['timestamp']);
+    });
+
+    test('a bridge without host events keeps the session-wide fact', () async {
+      owner.hostEventFacts = false;
+      live('a');
+      owner.networkChanged(networkType: 'wifi', online: true);
+      await owner.capturedFrames();
+      expect(networkFacts().single.containsKey('call_handle'), isFalse);
+    });
   });
 }

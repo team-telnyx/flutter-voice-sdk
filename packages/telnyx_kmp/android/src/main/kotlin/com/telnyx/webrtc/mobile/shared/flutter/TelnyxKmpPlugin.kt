@@ -143,10 +143,11 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 message = value.textOrNull("message") ?: "", code = value.textOrNull("code"),
                 isFatal = value["is_fatal"] as? Boolean ?: false, details = value.stringOrNull("details"), timestamp = timestamp)
             "logEntry" -> V2BridgeFacts.logEntry(value.string("level"), value.string("message"), timestamp)
-            "networkChanged" -> V2BridgeFacts.networkChanged(value.string("network_type"), value["online"] as? Boolean ?: error("Missing online"),
+            "networkChanged" -> stampedWith(value.stringOrNull("call_handle"),
+                V2BridgeFacts.networkChanged(value.string("network_type"), value["online"] as? Boolean ?: error("Missing online"),
                 initial = value["initial"] as? Boolean ?: false, effectiveType = value.textOrNull("effective_type"),
                 downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
-                connectionType = value.textOrNull("connection_type"), timestamp = timestamp)
+                connectionType = value.textOrNull("connection_type"), timestamp = timestamp))
             "mediaPermission" -> mediaPermission(value, timestamp)
             "socketFailed" -> socketFailed(value, timestamp)
             "pushNotification" -> nativePush("push_notification", PushNotificationPayload.serializer(), PushNotificationPayload(
@@ -218,6 +219,15 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
     private fun hostEvent(payload: EventPayload, handle: String?, timestamp: String?, encodedBytes: Int): V2BridgeFact =
         V2BridgeFact.HostEvent(payload, handle, timestamp, encodedBytes)
+
+    /**
+     * B1: KMP builds shared session events (network_changed) as call-less host events. JS
+     * copies a shared event to every active call with its call_id, so a copy the host stamped
+     * with [handle] is re-issued on that call's lease; without a handle it stays session-wide.
+     */
+    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+    private fun stampedWith(handle: String?, fact: V2BridgeFact): V2BridgeFact =
+        if (handle != null && fact is V2BridgeFact.HostEvent) fact.copy(handle = handle) else fact
 
     private val nativePushJson = Json { explicitNulls = false; encodeDefaults = false }
     /** Encodes a contract-typed payload and hands it to the shared KMP decoder/validator. */

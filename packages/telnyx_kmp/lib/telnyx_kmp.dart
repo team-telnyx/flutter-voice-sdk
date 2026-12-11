@@ -693,6 +693,7 @@ final class TelnyxV2Fact {
     String? trigger,
     String? connectionType,
     String? timestamp,
+    String? callHandle,
   }) {
     if (networkType.isEmpty || utf8.encode(networkType).length > 256) {
       throw ArgumentError('network_changed.network_type is empty or oversized');
@@ -717,6 +718,9 @@ final class TelnyxV2Fact {
       if (trigger != null && trigger.isNotEmpty) 'trigger': trigger,
       if (connectionType != null && connectionType.isNotEmpty)
         'connection_type': connectionType,
+      // B1: a copy stamped with one active call (JS shared-event fan-out);
+      // only the Android bridge reads it.
+      if (callHandle != null) 'call_handle': callHandle,
       'timestamp': timestamp ?? _time(),
     });
   }
