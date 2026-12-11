@@ -662,10 +662,37 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   V2SessionTimeline? _timeline;
   bool _sdkCreationStartedSent = false;
 
-  /// JS session events the bridge never synthesizes (Android only).
+  /// JS session events the bridge never synthesizes (Android only). Like the
+  /// JS SDK, a session event observed while a call is live — `session_timings`
+  /// and the `gateway_check_*` polls — is stamped with that call's own
+  /// handle; without a live call it stays session-wide.
   void _hostEvent(String event, Map<String, Object?> payload) {
     if (!hostEventFacts || !enabled) return;
-    _submit(TelnyxV2Fact.hostEvent(event, payload));
+    final call = _stampedCallFor(event);
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    if (call == null) {
+      _submit(TelnyxV2Fact.hostEvent(event, payload).at(timestamp));
+      return;
+    }
+    _submitAttributed(
+      call,
+      (handle) => TelnyxV2Fact.hostEvent(event, payload, callHandle: handle)
+          .at(timestamp),
+    );
+  }
+
+  /// The call a session event should be stamped with: only the JS session
+  /// events the native SDK stamps while a call is live (`session_timings`,
+  /// `gateway_check_*`); `sdk_creation_started` stays session-wide.
+  CallReportV2Call? _stampedCallFor(String event) {
+    const stampable = {
+      'session_timings',
+      'gateway_check_started',
+      'gateway_check_succeeded',
+      'gateway_check_failed',
+    };
+    if (!stampable.contains(event)) return null;
+    return _callForReport(null);
   }
 
   /// JS `sdk_creation_started` (order 1, before `sdk_created`): the SDK
@@ -1364,7 +1391,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   /// SocketError/45001 error, `extra.elapsed_ms`/`online`/`was_clean` (and
   /// the platform `error_type`). Never a `socket_closed` for a socket that
   /// never opened. A bridge without host events (iOS) keeps the legacy
-  /// `socket_closed` fact (code 500, failed).
+  /// `socket_closed` fact (code 500, failed). Like the JS SDK, a socket
+  /// failure observed while a call is live is stamped with that call.
   void socketFailed({
     required int attempt,
     required bool willRetry,
@@ -1373,23 +1401,30 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     String? errorType,
     String? legacyReason,
   }) {
+    final timestamp = DateTime.now().toUtc().toIso8601String();
     if (!hostEventFacts) {
       socketClosed(code: 500, reason: legacyReason, failed: true);
       return;
     }
-    _submit(
-      TelnyxV2Fact.socketFailed(
-        attempt: attempt < 1 ? 1 : attempt,
-        willRetry: willRetry,
-        extra: {
-          'was_clean': false,
-          'elapsed_ms': elapsedMs < 0 ? 0 : elapsedMs,
-          'online': online,
-          if (errorType != null && errorType.isNotEmpty)
-            'error_type': errorType,
-        },
-      ),
-    );
+    final call = _callForReport(null);
+    TelnyxV2Fact fact(String? handle) => TelnyxV2Fact.socketFailed(
+          attempt: attempt < 1 ? 1 : attempt,
+          willRetry: willRetry,
+          callHandle: handle,
+          extra: {
+            'was_clean': false,
+            'elapsed_ms': elapsedMs < 0 ? 0 : elapsedMs,
+            'online': online,
+            if (errorType != null && errorType.isNotEmpty)
+              'error_type': errorType,
+          },
+          timestamp: timestamp,
+        );
+    if (call == null) {
+      _submit(fact(null));
+      return;
+    }
+    _submitAttributed(call, fact);
   }
 
   /// One connectivity observation, mapped to the V2 `network_changed` event

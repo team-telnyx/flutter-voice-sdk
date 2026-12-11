@@ -286,4 +286,113 @@ void main() {
       expect(facts().where((f) => f['type'] == 'hostEvent'), isEmpty);
     });
   });
+
+  group('session events stamped during a call', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      ReconnectTokenStore.setSecureBackendForTesting(
+        InMemorySecureReconnectStorage(),
+      );
+      nativeCalls.clear();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        nativeCalls.add(call);
+        return switch (call.method) {
+          'configure' => 'native-owner',
+          'beginCall' => 'native-call-lease',
+          'capturedFrames' => <String>[],
+          _ => null,
+        };
+      });
+    });
+
+    tearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+
+    List<Map> submitFacts() => nativeCalls
+        .where((c) => c.method == 'submit')
+        .expand((c) => (c.arguments as Map)['facts'] as List)
+        .whereType<Map>()
+        .toList();
+
+    Map hostEvent(String event) => submitFacts()
+        .where((f) => f['type'] == 'hostEvent' && f['event'] == event)
+        .single;
+
+    void connectChain(CallReportV2Owner owner) {
+      owner.connectCalled();
+      owner.signalingFrame(
+          jsonEncode({'id': 'g1', 'method': 'telnyx_rtc.gatewayState'}),
+          outbound: true);
+      owner.signalingFrame(
+          jsonEncode({
+            'id': 'g1',
+            'result': {
+              'params': {'state': 'REGED'},
+            },
+          }),
+          outbound: false);
+      owner.clientReady();
+    }
+
+    test(
+        'gateway checks, session_timings and socket_failed carry the live call handle',
+        () async {
+      final owner = CallReportV2Owner(
+        'test',
+        const CallReportV2Options(
+            captureOnly: true, sdkInstanceId: 'instance-stamped'),
+      )..hostEventFacts = true;
+      addTearDown(owner.shutdown);
+      owner.beginCall(
+        'live-call',
+        outbound: true,
+        iceServersCount: 1,
+        customIceServers: false,
+      );
+      connectChain(owner);
+      owner.socketFailed(
+        attempt: 1,
+        willRetry: true,
+        online: true,
+        elapsedMs: 5,
+      );
+      await owner.capturedFrames();
+
+      expect(hostEvent('gateway_check_started')['call_handle'],
+          'native-call-lease');
+      expect(hostEvent('gateway_check_succeeded')['call_handle'],
+          'native-call-lease');
+      expect(hostEvent('session_timings')['call_handle'],
+          'native-call-lease');
+      final failed = submitFacts().firstWhere((f) => f['type'] == 'socketFailed');
+      expect(failed['call_handle'], 'native-call-lease');
+    });
+
+    test('with no live call the session events stay session-wide', () async {
+      final owner = CallReportV2Owner(
+        'test',
+        const CallReportV2Options(
+            captureOnly: true, sdkInstanceId: 'instance-session-wide'),
+      )..hostEventFacts = true;
+      addTearDown(owner.shutdown);
+      connectChain(owner);
+      owner.socketFailed(
+        attempt: 1,
+        willRetry: true,
+        online: true,
+        elapsedMs: 5,
+      );
+      await owner.capturedFrames();
+
+      for (final event in ['gateway_check_started', 'gateway_check_succeeded',
+          'session_timings']) {
+        expect(hostEvent(event).containsKey('call_handle'), isFalse);
+      }
+      final failed = submitFacts().firstWhere((f) => f['type'] == 'socketFailed');
+      expect(failed.containsKey('call_handle'), isFalse);
+    });
+  });
 }

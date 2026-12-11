@@ -380,7 +380,11 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      * events it has no factory for (media_permission, socket_failed) are built
      * here with the same internal fact type the factories return.
      */
-    /** JS `socket_failed` for a connect attempt that never opened (SDK-wide contract host event; no 0.2.10 factory helper). */
+    /** JS `socket_failed` for a connect attempt that never opened (contract host event; no 0.2.10 factory helper).
+     *
+     * Like the JS SDK, a socket failure observed while a call is live is stamped with that
+     * call's handle; the shared bridge then attributes it to the call lease.
+     */
     private fun socketFailed(value: Map<*, *>, timestamp: String?): V2BridgeFact {
         val failure = value["error"] as? Map<*, *> ?: error("Missing error")
         val info = CodedErrorInfo(name = failure.string("name"), message = failure["message"] as? String ?: "",
@@ -388,8 +392,9 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val attempt = value.number("attempt").also { require(it >= 1 && it % 1 == 0.0) }
         val willRetry = value["will_retry"] as? Boolean ?: error("Missing will_retry")
         val extra = value.extra()
+        val handle = value.stringOrNull("call_handle")
         return hostEvent(EventPayload.SocketFailed(SocketFailedPayload(info, value.doubleOrNull("close_code"), attempt,
-            willRetry, extra)), null, timestamp, utf8Bytes(info.name, info.message, info.code, extra?.toString()))
+            willRetry, extra)), handle, timestamp, utf8Bytes(info.name, info.message, info.code, extra?.toString()))
     }
 
     private fun utf8Bytes(vararg parts: String?): Int = parts.sumOf { it?.encodeToByteArray()?.size ?: 0 }
@@ -400,7 +405,8 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      * the strict contract codec (unknown keys, missing required fields or wrong types throw),
      * so the host cannot widen the wire contract. Same allowlist as the React Native bridge
      * (#187). call_timings is the only call-scoped one and must name its call; the session
-     * events must not.
+     * events (session_timings, gateway_check_*) may carry an optional call handle — like the
+     * JS SDK, a session event observed while a call is live is stamped with that call.
      */
     @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
     private val strictHostEvents: Map<String, (JsonObject) -> EventPayload> = mapOf(
@@ -414,7 +420,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun strictHostEvent(event: String, callHandle: String?, payload: String, timestamp: String?): V2BridgeFact {
         val build = strictHostEvents[event] ?: error("Unsupported V2 host event")
-        require((event == "call_timings") == (callHandle != null)) { "Host event scope mismatch" }
+        require(event != "call_timings" || callHandle != null) { "Host event scope mismatch" }
         val bytes = payload.encodeToByteArray().size
         require(bytes <= 16 * 1024) { "Host event too large" }
         val json = Json.parseToJsonElement(payload) as? JsonObject ?: error("Host event payload must be an object")

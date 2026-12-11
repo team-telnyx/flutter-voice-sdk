@@ -800,6 +800,7 @@ final class TelnyxV2Fact {
     String errorCode = '45001',
     int? closeCode = 1006,
     Map<String, Object?>? extra,
+    String? callHandle,
     String? timestamp,
   }) {
     if (attempt < 1) {
@@ -819,6 +820,9 @@ final class TelnyxV2Fact {
         'code': errorCode,
       },
       if (closeCode != null) 'close_code': closeCode,
+      // Like JS, a socket failure observed while a call is live is stamped
+      // with that call; the Android bridge maps it onto the call lease.
+      if (callHandle != null) 'call_handle': callHandle,
       if (extraValue != null) 'extra': extraValue,
       'timestamp': timestamp ?? _time(),
     });
