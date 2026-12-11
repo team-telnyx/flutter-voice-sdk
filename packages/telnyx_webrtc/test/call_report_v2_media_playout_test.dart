@@ -184,6 +184,23 @@ class _FakePeerConnection extends RTCPeerConnection {
         'selected': true,
         'localCandidateId': 'local-1',
         'remoteCandidateId': 'remote-1',
+        // JS camelCase pair counters, summed over all pairs as pairs.*.
+        'requestsSent': 3,
+        'requestsReceived': 5,
+        'responsesSent': 6,
+        'responsesReceived': 4,
+        'consentRequestsSent': 7,
+        'bytesSent': 1000,
+        'bytesReceived': 2000,
+        'packetsSent': 11,
+        'packetsReceived': 12,
+        'packetsDiscardedOnSend': 13,
+        'bytesDiscardedOnSend': 14,
+      }),
+      StatsReport('pair-2', 'candidate-pair', 0, {
+        'state': 'succeeded',
+        'requestsSent': 1,
+        'responsesReceived': 2,
       }),
       StatsReport('local-1', 'local-candidate', 0, {
         'candidateType': 'host',
@@ -239,7 +256,8 @@ void main() {
     final client = _ConnectedClient(
         const CallReportV2Options(captureOnly: true, sdkInstanceId: 'play'));
     final handler = CallHandler((_) {}, null);
-    final call = Call(_Socket(), client, 'session', '', '', handler, () {}, false);
+    final call =
+        Call(_Socket(), client, 'session', '', '', handler, () {}, false);
     handler.call = call;
     call.callId = 'playout-call';
     final peer = _ReportingPeer(_Socket(), client, _FakePeerConnection());
@@ -262,10 +280,24 @@ void main() {
     expect(numbers['src.audioLevel'], 0.25);
     // The audio RTP report keeps flowing through the existing gate.
     expect(numbers['in.packetsReceived'], 90.0);
+    // JS pairs.* totals use the raw stats keys, summed over ALL pairs.
+    expect(numbers['pairs.requestsSent'], 4.0);
+    expect(numbers['pairs.requestsReceived'], 5.0);
+    expect(numbers['pairs.responsesSent'], 6.0);
+    expect(numbers['pairs.responsesReceived'], 6.0);
+    expect(numbers['pairs.consentRequestsSent'], 7.0);
+    expect(numbers['pairs.bytesSent'], 1000.0);
+    expect(numbers['pairs.bytesReceived'], 2000.0);
+    expect(numbers['pairs.packetsSent'], 11.0);
+    expect(numbers['pairs.packetsReceived'], 12.0);
+    expect(numbers['pairs.packetsDiscardedOnSend'], 13.0);
+    expect(numbers['pairs.bytesDiscardedOnSend'], 14.0);
+    // No snake_case pair totals: the KMP core reads the raw JS keys.
+    expect(numbers.containsKey('pairs.requests_sent'), isFalse);
+    expect(numbers.containsKey('pairs.responses_received'), isFalse);
     // Rule 2: without a local audio track there is no measurable `sending`,
     // so no device-only initial media snapshot is emitted.
-    final media =
-        facts.where((f) => f['type'] == 'mediaSnapshot').toList();
+    final media = facts.where((f) => f['type'] == 'mediaSnapshot').toList();
     expect(media, isEmpty);
     // The remote candidate of the selected pair is still reported.
     final remote =

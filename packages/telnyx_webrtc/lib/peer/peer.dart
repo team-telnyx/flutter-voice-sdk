@@ -2068,29 +2068,30 @@ class Peer {
           });
         }
         // JS pairs.*: the same per-pair counters summed over ALL candidate
-        // pairs, next to the selected pair's pair.* values.
+        // pairs, next to the selected pair's pair.* values, keyed by the raw
+        // JS stats names (the KMP core reads totals from `pairs.` + the raw
+        // key).
         const pairsSumKeys = {
-          'bytesSent': 'bytes_sent',
-          'bytesReceived': 'bytes_received',
-          'packetsSent': 'packets_sent',
-          'packetsReceived': 'packets_received',
-          'packetsDiscardedOnSend': 'packets_discarded_on_send',
-          'bytesDiscardedOnSend': 'bytes_discarded_on_send',
-          'requestsSent': 'requests_sent',
-          'requestsReceived': 'requests_received',
-          'responsesSent': 'responses_sent',
-          'responsesReceived': 'responses_received',
-          'consentRequestsSent': 'consent_requests_sent',
+          'bytesSent',
+          'bytesReceived',
+          'packetsSent',
+          'packetsReceived',
+          'packetsDiscardedOnSend',
+          'bytesDiscardedOnSend',
+          'requestsSent',
+          'requestsReceived',
+          'responsesSent',
+          'responsesReceived',
+          'consentRequestsSent',
         };
         for (final report in reports) {
           if (report.type != 'candidate-pair') continue;
           report.values.forEach((key, value) {
-            final field = pairsSumKeys[key];
-            if (field == null) return;
+            if (!pairsSumKeys.contains(key)) return;
             final number =
                 value is num && value.isFinite ? value.toDouble() : null;
             if (number == null) return;
-            final sumKey = 'pairs.$field';
+            final sumKey = 'pairs.$key';
             numbers[sumKey] = (numbers[sumKey] ?? 0) + number;
           });
         }
