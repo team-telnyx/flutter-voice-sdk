@@ -279,7 +279,14 @@ void main() {
       expect(errors, hasLength(1));
       expect(errors.single['code'], '42001');
       expect(errors.single['call_handle'], 'native-call-lease');
-      expect(endedFacts().single['reason'], 'failed');
+      final ended = endedFacts().single;
+      expect(ended['reason'], 'failed');
+      // JS hangup({initiator: 'sdk:media-error'}) before answer: the
+      // pre-answer default cause USER_BUSY/17.
+      expect(ended['initiator'], 'sdk:media-error');
+      expect(ended['cause'], 'USER_BUSY');
+      expect(ended['cause_code'], 17);
+      expect(ended['answered'], isFalse);
     });
   });
 }

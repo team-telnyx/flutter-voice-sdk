@@ -126,6 +126,10 @@ class Call {
   bool _v2Answered = false;
   bool _v2Recovering = false;
   bool _v2RecoveryExhausted = false;
+
+  /// E5: the call is ended by the SDK after a failed media setup (JS
+  /// `hangup({initiator: 'sdk:media-error'})`).
+  bool _v2MediaError = false;
   String _v2EndReason = 'unknown';
   CallTerminationReason? _v2TerminationReason;
   Future<void>? _v2EndFuture;
@@ -180,6 +184,7 @@ class Call {
       /* A failing peer disposal must not block the teardown. */
     }
     stopAudio();
+    _v2MediaError = true;
     callHandler.changeState(CallState.error);
     callEnded();
     if (callId != null) {
@@ -212,17 +217,31 @@ class Call {
             : terminal == CallState.error
                 ? 'failed'
                 : _v2EndReason;
+        // E5: a media failure ends like JS `hangup({initiator:
+        // 'sdk:media-error'})` with the JS state-dependent default cause:
+        // USER_BUSY/17 before answer, NORMAL_CLEARING/16 after.
+        final mediaError = _v2MediaError && reason == 'failed';
         final termination = exhausted
             ? const CallTerminationReason(
                 cause: 'RECOVERY_ON_TIMER_EXPIRE',
                 causeCode: 102,
               )
-            : _v2TerminationReason;
+            : mediaError
+                ? (answered
+                    ? const CallTerminationReason(
+                        cause: 'NORMAL_CLEARING',
+                        causeCode: 16,
+                      )
+                    : const CallTerminationReason(
+                        cause: 'USER_BUSY',
+                        causeCode: 17,
+                      ))
+                : _v2TerminationReason;
         // JS-vocabulary hangup initiator: null means the SDK lost the session.
         final initiator = switch (reason) {
           'local_hangup' => 'app:hangup',
           'remote_hangup' => 'remote:telnyx_rtc.bye',
-          'failed' => 'sdk:error',
+          'failed' => mediaError ? 'sdk:media-error' : 'sdk:error',
           _ => exhausted ? 'sdk:reconnection-timeout' : null,
         };
         try {
