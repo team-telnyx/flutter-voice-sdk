@@ -239,7 +239,8 @@ class Call {
                 : _v2TerminationReason;
         // JS-vocabulary hangup initiator: null means the SDK lost the session.
         final initiator = switch (reason) {
-          'local_hangup' => 'app:hangup',
+          // JS `hangup()` default initiator (BaseCall.hangup).
+          'local_hangup' => 'app:call.hangup',
           'remote_hangup' => 'remote:telnyx_rtc.bye',
           'failed' => mediaError ? 'sdk:media-error' : 'sdk:error',
           _ => exhausted ? 'sdk:reconnection-timeout' : null,
@@ -605,6 +606,14 @@ class Call {
       // Default to NORMAL_CLEARING for other states
       _ => (CauseCode.NORMAL_CLEARING.value, CauseCode.NORMAL_CLEARING.name),
     };
+
+    // The report carries the cause the BYE sends, like the JS `hangup()`
+    // (NORMAL_CLEARING/16 after answer, USER_BUSY/17 when rejecting) and
+    // native #903. A cause the SDK already recorded (remote BYE) is kept.
+    _v2TerminationReason ??= CallTerminationReason(
+      cause: causeName,
+      causeCode: causeCode,
+    );
 
     final byeParams = SendByeParams(
       cause: causeName,

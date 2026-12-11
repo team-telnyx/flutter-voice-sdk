@@ -262,7 +262,7 @@ void main() {
       lastState: CallState.ringing,
       answered: false,
       durationMs: 0,
-      initiator: 'app:hangup',
+      initiator: 'app:call.hangup',
     );
     await owner.capturedFrames();
     final facts = nativeCalls
@@ -271,7 +271,7 @@ void main() {
         .cast<Map>()
         .where((f) => f['type'] == 'callEndedWithCause');
     expect(facts.single['reason'], 'rejected');
-    expect(facts.single['initiator'], 'app:hangup');
+    expect(facts.single['initiator'], 'app:call.hangup');
     owner.shutdown();
     await owner.capturedFrames();
   });
