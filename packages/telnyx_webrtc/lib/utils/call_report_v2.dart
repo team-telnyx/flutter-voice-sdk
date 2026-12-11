@@ -1024,6 +1024,40 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         ),
       );
 
+  /// One connect attempt that failed before the socket opened (gap #2),
+  /// like JS `socketEnded` without `openedAt`: `socket_failed` with
+  /// [attempt], [willRetry], close code 1006 and the canonical
+  /// SocketError/45001 error, `extra.elapsed_ms`/`online`/`was_clean` (and
+  /// the platform `error_type`). Never a `socket_closed` for a socket that
+  /// never opened. A bridge without host events (iOS) keeps the legacy
+  /// `socket_closed` fact (code 500, failed).
+  void socketFailed({
+    required int attempt,
+    required bool willRetry,
+    required bool online,
+    required int elapsedMs,
+    String? errorType,
+    String? legacyReason,
+  }) {
+    if (!hostEventFacts) {
+      socketClosed(code: 500, reason: legacyReason, failed: true);
+      return;
+    }
+    _submit(
+      TelnyxV2Fact.socketFailed(
+        attempt: attempt < 1 ? 1 : attempt,
+        willRetry: willRetry,
+        extra: {
+          'was_clean': false,
+          'elapsed_ms': elapsedMs < 0 ? 0 : elapsedMs,
+          'online': online,
+          if (errorType != null && errorType.isNotEmpty)
+            'error_type': errorType,
+        },
+      ),
+    );
+  }
+
   /// One connectivity observation, mapped to the V2 `network_changed` event
   /// like JS `networkSnapshot`: an offline transition (online -> offline/none)
   /// and its recovery are emitted as their own facts, deduplicated by the

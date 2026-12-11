@@ -33,16 +33,32 @@ class TxSocket with TxSocketPingMetricsMixin {
   /// connectivity state; parity with the React Native SDK).
   Future<bool> Function() networkLostProbe = () async => false;
 
+  /// Synchronous connectivity snapshot for the V2 `socket_failed`
+  /// `extra.online` (JS `navigator.onLine`). The client injects its last
+  /// reported connectivity state.
+  bool Function() onlineNow = () => true;
+
+  /// Whether the session will make another connect attempt after a failed
+  /// one (V2 `socket_failed.will_retry`, JS `hasAutoReconnect()`): the
+  /// client reports its offline recovery loop.
+  bool Function() socketFailureWillRetry = () => false;
+
   WebSocket? _socket;
   late OnOpenCallback onOpen;
   late OnMessageCallback onMessage;
   late OnCloseCallback onClose;
   int _connectGeneration = 0;
 
+  /// Consecutive connect attempts since the last socket that opened (JS
+  /// `socket.attempt` within one reconnect chain).
+  int _attempts = 0;
+
   /// Connect to the WebSocket server
   void connect() async {
     callReportV2Owner?.socketStarting(hostAddress);
     final generation = ++_connectGeneration;
+    final attempt = ++_attempts;
+    final startedAt = DateTime.now();
     final openCallback = onOpen;
     final messageCallback = onMessage;
     final closeCallback = onClose;
@@ -62,6 +78,7 @@ class TxSocket with TxSocketPingMetricsMixin {
       }
 
       _socket = socket;
+      _attempts = 0;
       callReportV2Owner?.socketOpened(hostAddress);
       socket
         ..pingInterval = const Duration(seconds: 10)
@@ -97,7 +114,16 @@ class TxSocket with TxSocketPingMetricsMixin {
     } catch (e) {
       if (!_isCurrentAttempt(generation)) return;
 
-      callReportV2Owner?.socketClosed(code: 500, reason: e.toString(), failed: true);
+      // The socket never opened: JS reports `socket_failed`, never a
+      // `socket_closed` (gap #2).
+      callReportV2Owner?.socketFailed(
+        attempt: attempt,
+        willRetry: socketFailureWillRetry(),
+        online: onlineNow(),
+        elapsedMs: DateTime.now().difference(startedAt).inMilliseconds,
+        errorType: e.runtimeType.toString(),
+        legacyReason: e.toString(),
+      );
       cleanPingIntervals();
       closeCallback.call(500, e.toString());
     }
@@ -165,6 +191,9 @@ class TxSocket with TxSocketPingMetricsMixin {
       unawaited(socket.close());
     }
   }
+
+  /// Whether a socket opened by [connect] is still live (not yet closed).
+  bool get isOpen => _socket != null;
 
   bool _isCurrentAttempt(int generation) {
     return generation == _connectGeneration;

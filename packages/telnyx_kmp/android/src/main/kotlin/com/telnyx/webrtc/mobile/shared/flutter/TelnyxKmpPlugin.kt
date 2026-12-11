@@ -148,6 +148,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
                 connectionType = value.textOrNull("connection_type"), timestamp = timestamp)
             "mediaPermission" -> mediaPermission(value, timestamp)
+            "socketFailed" -> socketFailed(value, timestamp)
             "pushNotification" -> nativePush("push_notification", PushNotificationPayload.serializer(), PushNotificationPayload(
                 value.string("stage"), value.string("observationSource"), value.pushContext(), value.stringOrNull("outcome"),
                 value.stringOrNull("reason"), value.numberOrNull("durationMs"), value.stringOrNull("appState"),
@@ -200,6 +201,18 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      * events it has no factory for (media_permission, socket_failed) are built
      * here with the same internal fact type the factories return.
      */
+    /** JS `socket_failed` for a connect attempt that never opened (SDK-wide contract host event; no 0.2.10 factory helper). */
+    private fun socketFailed(value: Map<*, *>, timestamp: String?): V2BridgeFact {
+        val failure = value["error"] as? Map<*, *> ?: error("Missing error")
+        val info = CodedErrorInfo(name = failure.string("name"), message = failure["message"] as? String ?: "",
+            code = failure.string("code"))
+        val attempt = value.number("attempt").also { require(it >= 1 && it % 1 == 0.0) }
+        val willRetry = value["will_retry"] as? Boolean ?: error("Missing will_retry")
+        val extra = value.extra()
+        return hostEvent(EventPayload.SocketFailed(SocketFailedPayload(info, value.doubleOrNull("close_code"), attempt,
+            willRetry, extra)), null, timestamp, utf8Bytes(info.name, info.message, info.code, extra?.toString()))
+    }
+
     private fun utf8Bytes(vararg parts: String?): Int = parts.sumOf { it?.encodeToByteArray()?.size ?: 0 }
 
     @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")

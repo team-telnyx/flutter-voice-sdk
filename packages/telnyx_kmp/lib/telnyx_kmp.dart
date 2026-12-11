@@ -764,6 +764,46 @@ final class TelnyxV2Fact {
     });
   }
 
+  /// One signaling connect attempt that failed before the socket opened,
+  /// like JS `SessionTelemetry.socketEnded` for a socket without `openedAt`:
+  /// `socket_failed` with the coded connect error (SocketError, 45001), the
+  /// close code (1006: no close frame), the attempt number and whether the
+  /// session will retry; [extra] carries `elapsed_ms`, `online` and
+  /// `was_clean`. SDK-wide. Android bridge only (a contract host event; KMP
+  /// 0.2.10 has no factory helper for it).
+  factory TelnyxV2Fact.socketFailed({
+    required int attempt,
+    required bool willRetry,
+    String errorName = 'SocketError',
+    String errorMessage =
+        'WebSocket closed before the connection was established',
+    String errorCode = '45001',
+    int? closeCode = 1006,
+    Map<String, Object?>? extra,
+    String? timestamp,
+  }) {
+    if (attempt < 1) {
+      throw ArgumentError('socket_failed.attempt must be at least 1');
+    }
+    if (errorCode.isEmpty || utf8.encode(errorCode).length > 64) {
+      throw ArgumentError('socket_failed.error.code is empty or oversized');
+    }
+    final extraValue = _extra('socket_failed', extra);
+    return TelnyxV2Fact._({
+      'type': 'socketFailed',
+      'attempt': attempt,
+      'will_retry': willRetry,
+      'error': {
+        'name': _bounded(errorName, 256),
+        'message': _bounded(errorMessage, 4096),
+        'code': errorCode,
+      },
+      if (closeCode != null) 'close_code': closeCode,
+      if (extraValue != null) 'extra': extraValue,
+      'timestamp': timestamp ?? _time(),
+    });
+  }
+
   /// Truncates [value] to at most [max] UTF-16 units (ASCII-safe bound).
   static String _bounded(String value, int max) =>
       value.length <= max ? value : value.substring(0, max);

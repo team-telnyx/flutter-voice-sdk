@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:telnyx_kmp/telnyx_kmp.dart';
 import 'package:telnyx_webrtc/config.dart';
@@ -295,6 +296,28 @@ class TelnyxClient {
   // Map to track reconnection timers for each call
   final Map<String?, Timer> _reconnectionTimers = {};
 
+  /// Gap #2 offline recovery loop: while offline with a recovering call the
+  /// socket is retried like the JS reconnect (each failure is a V2
+  /// `socket_failed`), until the network is back or the call gives up.
+  bool _offlineRetryActive = false;
+  int _offlineRetryAttempts = 0;
+  Timer? _offlineRetryTimer;
+
+  /// Delay before offline reconnect attempt `attempt` (1-based); defaults
+  /// to the JS backoff with random jitter. Replaceable for tests.
+  @visibleForTesting
+  Duration Function(int attempt) offlineReconnectDelayFor =
+      (attempt) => offlineReconnectDelay(attempt, math.Random().nextDouble());
+
+  /// JS `BaseSession.reconnectDelay`: `min(1000 * 2^(attempt-1), 30000)` ms
+  /// plus `floor(delay * 0.25 * (jitter * 2 - 1))` (±25 %), [jitter] in
+  /// [0, 1).
+  static Duration offlineReconnectDelay(int attempt, double jitter) {
+    final base = math.min(1000 * math.pow(2, attempt - 1), 30000).toInt();
+    final offset = (base * 0.25 * (jitter * 2 - 1)).floor();
+    return Duration(milliseconds: base + offset);
+  }
+
   // Current widget settings from AI conversation
   WidgetSettings? _currentWidgetSettings;
 
@@ -314,6 +337,7 @@ class TelnyxClient {
     // E4: the socket close handler probes connectivity to classify an
     // unannounced socket close as `closed_by network` in the V2 Call Report.
     txSocket.networkLostProbe = _isNetworkLostNow;
+    _wireSocketFailureReporting();
     callReportV2Owner = CallReportV2Owner(
       VersionUtils.getSDKVersion(),
       callReportV2,
@@ -2422,9 +2446,75 @@ class TelnyxClient {
       // Start a reconnection timeout timer for this call
       _startReconnectionTimer(call);
     }
+    _startOfflineRecoveryLoop();
+  }
+
+  /// Injects the connectivity and retry state [TxSocket] stamps on a V2
+  /// `socket_failed` (JS `navigator.onLine` and `hasAutoReconnect()`).
+  void _wireSocketFailureReporting() {
+    txSocket
+      ..onlineNow = (() => !(_previousConnectivityResult ?? const [])
+          .contains(ConnectivityResult.none))
+      ..socketFailureWillRetry = (() => _offlineRetryActive);
+  }
+
+  /// Gap #2: JS keeps reconnecting while offline (each attempt that never
+  /// opens is a `socket_failed`). With auto-reconnect and a call to recover,
+  /// retry the socket on the JS backoff until the network is back, the call
+  /// gives up, or the client reconnects/tears down. The connection
+  /// generation is not bumped, so the reconnection timers still give up.
+  void _startOfflineRecoveryLoop() {
+    if (_offlineRetryActive || !_autoReconnectLogin || _isTornDown) return;
+    if (activeCalls().isEmpty) return;
+    _offlineRetryActive = true;
+    _offlineRetryAttempts = 0;
+    _scheduleOfflineRetry(_connectionGeneration);
+  }
+
+  void _scheduleOfflineRetry(int generation) {
+    _offlineRetryTimer?.cancel();
+    _offlineRetryTimer = Timer(
+      offlineReconnectDelayFor(_offlineRetryAttempts + 1),
+      () => _offlineRetry(generation),
+    );
+  }
+
+  void _offlineRetry(int generation) {
+    _offlineRetryTimer = null;
+    if (!_offlineRetryActive) return;
+    if (_isTornDown ||
+        !_isActiveConnectionGeneration(generation) ||
+        activeCalls().isEmpty) {
+      _stopOfflineRecoveryLoop();
+      return;
+    }
+    // The previous socket has not closed yet: nothing to reconnect.
+    if (txSocket.isOpen) {
+      _scheduleOfflineRetry(generation);
+      return;
+    }
+    _offlineRetryAttempts++;
+    txSocket
+      ..onOpen = () {
+        if (!_offlineRetryActive) return;
+        // Reachable again: hand over to the regular network-back recovery.
+        _handleNetworkReconnection(NetworkReason.networkSwitch);
+      }
+      ..onMessage = (_) {}
+      ..onClose = (_, __) {
+        if (_offlineRetryActive) _scheduleOfflineRetry(generation);
+      }
+      ..connect();
+  }
+
+  void _stopOfflineRecoveryLoop() {
+    _offlineRetryActive = false;
+    _offlineRetryTimer?.cancel();
+    _offlineRetryTimer = null;
   }
 
   void _handleNetworkReconnection(NetworkReason reason) {
+    _stopOfflineRecoveryLoop();
     // Check for autoReconnect is enabled before attempting network reconnection
     if (!_autoReconnectLogin) {
       GlobalLogger(
@@ -2510,6 +2600,7 @@ class TelnyxClient {
         }
         // Remove the timer from the map
         _reconnectionTimers.remove(call.callId);
+        if (activeCalls().isEmpty) _stopOfflineRecoveryLoop();
       },
     );
   }
@@ -2526,6 +2617,7 @@ class TelnyxClient {
   }
 
   void _cancelReconnectionTimers() {
+    _stopOfflineRecoveryLoop();
     for (final timer in _reconnectionTimers.values) {
       timer.cancel();
     }
@@ -3244,6 +3336,7 @@ class TelnyxClient {
           'TelnyxClient._connectWithCallBack: connecting to WebSocket $_serverConfiguration.socketUrl',
         );
       }
+      _wireSocketFailureReporting();
       txSocket
         ..callReportV2Owner = callReportV2Owner
         ..onOpen = () {
@@ -3306,6 +3399,7 @@ class TelnyxClient {
     GlobalLogger(
       onReport: callReportV2Owner.consoleLog,
     ).i('connecting to WebSocket ${_logSafeHostAddress(hostAddress)}');
+    _wireSocketFailureReporting();
     txSocket
       ..callReportV2Owner = callReportV2Owner
       ..onOpen = () {
@@ -3527,6 +3621,7 @@ class TelnyxClient {
           onReport: callReportV2Owner.consoleLog,
         ).i('connecting to WebSocket $_serverConfiguration.socketUrl');
       }
+      _wireSocketFailureReporting();
       txSocket
         ..callReportV2Owner = callReportV2Owner
         ..onOpen = () {
