@@ -148,6 +148,19 @@ class Call {
     _v2RecoveryExhausted = true;
   }
 
+  /// Internal SDK fact: per-call recovery gave up (the reconnect/reattach
+  /// fallback failed) and the call is torn down in the recoverable DROPPED
+  /// state, which no longer ends the V2 report on its own (B4). The report
+  /// ends here like the reconnection-timeout give-up: `network_lost` with the
+  /// RECOVERY_ON_TIMER_EXPIRE/102 cause and the `sdk:reconnection-timeout`
+  /// initiator.
+  void finishReportingAfterRecoveryGaveUp() {
+    final id = callId;
+    if (id == null) return;
+    _v2RecoveryExhausted = true;
+    unawaited(_finishV2(id, CallState.dropped));
+  }
+
   /// Ends the call locally after a failed media setup (E5): the coded V2
   /// `error` fact has already been emitted by the caller, so this only moves
   /// the call to its terminal [CallState.error] state — which emits the V2

@@ -10,6 +10,7 @@ import 'package:telnyx_webrtc/config/telnyx_config.dart';
 import 'package:telnyx_webrtc/model/call_state.dart';
 import 'package:telnyx_webrtc/model/gateway_state.dart';
 import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
+import 'package:telnyx_webrtc/src/recovery/call_recovery_binding.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
@@ -156,6 +157,36 @@ void main() {
     expect(end['cause_code'], 102);
     expect(end['last_state'], 'recovering');
     expect(end['initiator'], 'sdk:reconnection-timeout');
+    expect(end['answered'], isTrue);
+  });
+
+  test(
+      'socket_closed path: a closed signaling socket keeps the call active '
+      'and a recovery give-up ends it network_lost exactly once', () async {
+    final client = await connectedClient(reconnectionTimeout: 60000);
+    addTearDown(client.dispose);
+    final call = liveCall(client, 'socket-closed-call');
+
+    // The signaling socket dies while the OS still reports connectivity.
+    client.txSocket.onClose(1006, 'abnormal closure');
+    await pumpEventQueue();
+    await client.callReportV2Owner.capturedFrames();
+    expect(ended(), isEmpty, reason: 'no call_ended at socket_closed');
+    expect(states().last['state'], 'active');
+
+    // The per-call reconnect/reattach fallback gave up.
+    CallRecoveryBinding(call, client).onRecoveryFailed();
+    await pumpEventQueue();
+    await client.callReportV2Owner.capturedFrames();
+
+    expect(call.callState, CallState.dropped);
+    expect(client.calls.containsKey('socket-closed-call'), isFalse);
+    final end = ended().single;
+    expect(end['reason'], 'network_lost');
+    expect(end['cause'], 'RECOVERY_ON_TIMER_EXPIRE');
+    expect(end['cause_code'], 102);
+    expect(end['initiator'], 'sdk:reconnection-timeout');
+    expect(end['last_state'], 'recovering');
     expect(end['answered'], isTrue);
   });
 

@@ -126,10 +126,11 @@ class CallRecoveryBinding extends CallRecoveryDelegate {
   }
 
   /// Ends the call locally after recovery gave up (E4): the recovery episode
-  /// cannot produce a replacement, so the call must not dangle. Matches the
-  /// native Android parity: the V2 `call_ended` fact is emitted exactly once
-  /// by the dropped-state transition with end reason `network_lost`, the
-  /// call's last state mapped to `recovering` and `answered` per state.
+  /// cannot produce a replacement, so the call must not dangle. DROPPED is a
+  /// recoverable state for the V2 report (B4), so the give-up ends the report
+  /// explicitly, exactly once: `network_lost` (RECOVERY_ON_TIMER_EXPIRE/102,
+  /// `sdk:reconnection-timeout`), last state `recovering`, `answered` per
+  /// state — the socket-closed path's counterpart of the reconnection timer.
   void _endCallAfterRecoveryFailure() {
     final call = _call;
     final callId = _callId;
@@ -148,6 +149,7 @@ class CallRecoveryBinding extends CallRecoveryDelegate {
     call.callHandler.changeState(
       CallState.dropped.withNetworkReason(NetworkReason.networkLost),
     );
+    call.finishReportingAfterRecoveryGaveUp();
     call.stopAudio();
     call.peerConnection?.closeSession();
     _client.calls.remove(callId);
