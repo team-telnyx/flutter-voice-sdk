@@ -303,9 +303,8 @@ void main() {
         throwsArgumentError,
       );
       expect(
-        () => TelnyxV2Fact.mediaSnapshot('h', <String, Object?>{
-          'changed': <String>[]
-        }),
+        () => TelnyxV2Fact.mediaSnapshot(
+            'h', <String, Object?>{'changed': <String>[]}),
         throwsArgumentError,
       );
     });
@@ -381,6 +380,116 @@ void main() {
             networkType: 'wifi', online: true, effectiveType: '6g'),
         throwsArgumentError,
       );
+    });
+  });
+
+  group('withPayload', () {
+    test('adds fields and extra to any fact and drops empty maps', () async {
+      final enriched = await submitOne(TelnyxV2Fact.callEndedWithCause(
+        'handle-fields',
+        reason: 'remote_hangup',
+        lastState: 'active',
+        answered: true,
+        durationMs: 10,
+      ).withPayload(fields: {
+        'dtls_state': 'connected',
+      }, extra: {
+        'final_stats': true,
+      }));
+      expect(enriched['fields'], {'dtls_state': 'connected'});
+      expect(enriched['extra'], {'final_stats': true});
+      final plain = await submitOne(
+          TelnyxV2Fact.callState('handle-fields2', V2CallState.active));
+      expect(plain.containsKey('fields'), isFalse);
+      expect(plain.containsKey('extra'), isFalse);
+    });
+
+    test('empty maps stay absent', () async {
+      final value = await submitOne(
+          TelnyxV2Fact.clientReady().withPayload(fields: {}, extra: {}));
+      expect(value.containsKey('fields'), isFalse);
+      expect(value.containsKey('extra'), isFalse);
+    });
+  });
+
+  group('callIdentifiers', () {
+    test('carries the signaling identifiers that were reported', () async {
+      final value = await submitOne(TelnyxV2Fact.callIdentifiers(
+        'handle-ids',
+        telnyxLegId: 'leg-1',
+        telnyxSessionId: 'session-1',
+        sipCallId: 'sip-1',
+      ));
+      expect(value['type'], 'callIdentifiers');
+      expect(value['call_handle'], 'handle-ids');
+      expect(value['telnyx_leg_id'], 'leg-1');
+      expect(value['telnyx_session_id'], 'session-1');
+      expect(value['sip_call_id'], 'sip-1');
+    });
+
+    test('omits unknown identifiers', () async {
+      final value =
+          await submitOne(TelnyxV2Fact.callIdentifiers('handle-ids2'));
+      expect(value.containsKey('telnyx_leg_id'), isFalse);
+      expect(value.containsKey('telnyx_session_id'), isFalse);
+      expect(value.containsKey('sip_call_id'), isFalse);
+    });
+  });
+
+  group('peerStates', () {
+    test('carries the observed JS state names', () async {
+      final value = await submitOne(TelnyxV2Fact.peerStates(
+        'handle-peer',
+        signalingState: 'stable',
+        iceConnectionState: 'connected',
+        iceGatheringState: 'complete',
+        connectionState: 'connecting',
+      ));
+      expect(value['type'], 'peerStates');
+      expect(value['call_handle'], 'handle-peer');
+      expect(value['signaling_state'], 'stable');
+      expect(value['ice_connection_state'], 'connected');
+      expect(value['ice_gathering_state'], 'complete');
+      expect(value['connection_state'], 'connecting');
+    });
+
+    test('omits unreported states', () async {
+      final value = await submitOne(
+          TelnyxV2Fact.peerStates('handle-peer2', connectionState: 'new'));
+      expect(value.containsKey('signaling_state'), isFalse);
+      expect(value.containsKey('ice_connection_state'), isFalse);
+      expect(value.containsKey('ice_gathering_state'), isFalse);
+      expect(value['connection_state'], 'new');
+    });
+  });
+
+  group('nextLogin', () {
+    test('announces the login frame with the resume session and rpc id',
+        () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'configure' => 'native-session',
+          _ => null,
+        };
+      });
+      addTearDown(() => TestDefaultBinaryMessengerBinding
+          .instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null));
+      final client = await TelnyxV2Client.configure(
+        nativeClientKey: 'facts-test-login',
+        sdkInstanceId: 'instance',
+        sdkVersion: 'test',
+        osVersion: 'synthetic',
+        captureOnly: true,
+        channel: channel,
+      );
+      await client.nextLogin('server-session-1', 'rpc-1');
+      final call = calls.lastWhere((c) => c.method == 'nextLogin');
+      expect(call.arguments['resumeSessionId'], 'server-session-1');
+      expect(call.arguments['rpcId'], 'rpc-1');
     });
   });
 }

@@ -111,7 +111,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         "callEnded" -> if (endedHandle == null) endedHandle = map.string("callHandle")
                         "callEndedWithCause" -> if (endedHandle == null) endedHandle = map.string("call_handle")
                     }
-                    mapped.add(fact(map))
+                    mapped.add(withPayloadFact(fact(map), map))
                 }
                 val additions = ArrayList<V2BridgeFact>()
                 for (handle in startedHandles) {
@@ -130,6 +130,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 null
             }
             "capturedFrames" -> client.capturedFrames()
+            "nextLogin" -> client.nextLogin(args["resumeSessionId"] as? String, args.string("rpcId"))
             "suspend" -> { telemetrySuspended.set(true); client.suspendTelemetry(); null }
             "resume" -> { telemetrySuspended.set(false); client.resumeTelemetry(); null }
             else -> error("Unsupported V2 method")
@@ -188,15 +189,16 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 message = value.textOrNull("message") ?: "", code = value.textOrNull("code"),
                 isFatal = value["is_fatal"] as? Boolean ?: false, details = value.stringOrNull("details"), timestamp = timestamp)
             "logEntry" -> V2BridgeFacts.logEntry(value.string("level"), value.string("message"), timestamp)
-            "networkChanged" -> stampedWith(value.stringOrNull("call_handle"),
-                V2BridgeFacts.networkChanged(value.string("network_type"), value["online"] as? Boolean ?: error("Missing online"),
-                initial = value["initial"] as? Boolean ?: false, effectiveType = value.textOrNull("effective_type"),
-                downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
-                connectionType = value.textOrNull("connection_type"), timestamp = timestamp))
-            "mediaPermission" -> mediaPermission(value, timestamp)
-            "socketFailed" -> socketFailed(value, timestamp)
-            "hostEvent" -> strictHostEvent(value.string("event"), value.stringOrNull("call_handle"),
-                value.string("payload"), timestamp)
+            "networkChanged" -> networkChangedFact(value, timestamp)
+            "callIdentifiers" -> V2BridgeFacts.callIdentifiers(value.string("call_handle"),
+                value.stringOrNull("telnyx_leg_id"), value.stringOrNull("telnyx_session_id"),
+                value.stringOrNull("sip_call_id"), timestamp)
+            "peerStates" -> V2BridgeFacts.peerStates(value.string("call_handle"),
+                value.stringOrNull("signaling_state"), value.stringOrNull("ice_connection_state"),
+                value.stringOrNull("ice_gathering_state"), value.stringOrNull("connection_state"), timestamp)
+            "mediaPermission" -> mediaPermissionFact(value, timestamp)
+            "socketFailed" -> socketFailedFact(value, timestamp)
+            "hostEvent" -> hostEventFact(value, timestamp)
             "pushNotification" -> nativePush("push_notification", PushNotificationPayload.serializer(), PushNotificationPayload(
                 value.string("stage"), value.string("observationSource"), value.pushContext(), value.stringOrNull("outcome"),
                 value.stringOrNull("reason"), value.numberOrNull("durationMs"), value.stringOrNull("appState"),
@@ -269,13 +271,23 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         liveCallHandles.clear()
     }
 
-    private fun listedDevice(device: V2AudioDevice) = ListedDevice(
-        device.id, device.label,
-        if (device.input) DeviceKind.AUDIOINPUT else DeviceKind.AUDIOOUTPUT
-    )
+    /** JS wire device list entry: {id, label, kind}. */
+    private fun listedDeviceJson(device: V2AudioDevice): JsonObject = buildJsonObject {
+        put("id", JsonPrimitive(device.id))
+        put("label", JsonPrimitive(device.label))
+        put("kind", JsonPrimitive(if (device.input) "audioinput" else "audiooutput"))
+    }
 
-    /** KMP 0.2.10's DeviceChangedPayload has no `initial` field; it rides `extra` until the shared module exposes it. */
-    private fun deviceExtra(initial: Boolean): JsonObject = buildJsonObject { put("initial", JsonPrimitive(initial)) }
+    /** JS wire device change payload: {device, device_count?, initial?}. */
+    private fun deviceJson(id: String, label: String, deviceCount: Double?, initial: Boolean?): String =
+        buildJsonObject {
+            put("device", buildJsonObject {
+                put("id", JsonPrimitive(id))
+                put("label", JsonPrimitive(label))
+            })
+            deviceCount?.let { put("device_count", JsonPrimitive(it)) }
+            initial?.let { put("initial", JsonPrimitive(it)) }
+        }.toString()
 
     private fun deviceTimestamp(): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
@@ -288,12 +300,12 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     ) {
         if (telemetrySuspended.get()) return
         val session = configuredSession ?: return
-        val listed = devices.take(128).map(::listedDevice)
-        val bytes = utf8Bytes(*listed.flatMap { listOf(it.id, it.label) }.toTypedArray())
-        val sessionWide = listOf(
-            hostEvent(EventPayload.DeviceListChanged(DeviceListChangedPayload(listed,
-                added.map(::listedDevice), removed.map(::listedDevice))), null, deviceTimestamp(), bytes)
-        )
+        val json = buildJsonObject {
+            put("devices", buildJsonArray { devices.take(128).forEach { add(listedDeviceJson(it)) } })
+            put("added", buildJsonArray { added.forEach { add(listedDeviceJson(it)) } })
+            put("removed", buildJsonArray { removed.forEach { add(listedDeviceJson(it)) } })
+        }.toString()
+        val sessionWide = listOf(V2BridgeFacts.hostEvent("device_list_changed", json, deviceTimestamp()))
         val perCall = liveCallHandles.map { handle ->
             handle to inputDeviceFact(handle, initial = false)
         }
@@ -303,15 +315,14 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private fun emitDeviceOutput(device: V2AudioDevice) {
         if (telemetrySuspended.get()) return
         val session = configuredSession ?: return
-        val outputCount = synchronized(deviceLock) { deviceInventory?.count { !it.input } }
+        val outputCount = synchronized(deviceLock) { deviceInventory?.count { !it.input }?.toDouble() }
         val sessionWide = listOf(
-            hostEvent(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label))),
-                null, deviceTimestamp(), utf8Bytes(device.id, device.label))
+            V2BridgeFacts.hostEvent("output_device_changed",
+                deviceJson(device.id, device.label, deviceCount = null, initial = null), deviceTimestamp())
         )
         val perCall = liveCallHandles.map { handle ->
-            handle to hostEvent(EventPayload.OutputDeviceChanged(DeviceChangedPayload(
-                DeviceInfo(device.id, device.label), outputCount?.toDouble(), deviceExtra(initial = false))),
-                handle, deviceTimestamp(), utf8Bytes(device.id, device.label))
+            handle to V2BridgeFacts.hostEventForCall("output_device_changed",
+                deviceJson(device.id, device.label, outputCount, initial = false), handle, deviceTimestamp())
         }
         submitDeviceFacts(session, sessionWide, perCall)
     }
@@ -323,21 +334,18 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val outputCount = deviceInventory?.count { !it.input }?.toDouble()
         val facts = ArrayList<V2BridgeFact>(2)
         deviceOutput?.let { device ->
-            facts.add(hostEvent(EventPayload.OutputDeviceChanged(DeviceChangedPayload(
-                DeviceInfo(device.id, device.label), outputCount, deviceExtra(initial = true))),
-                handle, deviceTimestamp(), utf8Bytes(device.id, device.label)))
+            facts.add(V2BridgeFacts.hostEventForCall("output_device_changed",
+                deviceJson(device.id, device.label, outputCount, initial = true), handle, deviceTimestamp()))
         }
-        facts.add(hostEvent(EventPayload.InputDeviceChanged(DeviceChangedPayload(
-            DeviceInfo("call-microphone", "microphone"), inputCount, deviceExtra(initial = true))),
-            handle, deviceTimestamp(), utf8Bytes("call-microphone", "microphone")))
+        facts.add(V2BridgeFacts.hostEventForCall("input_device_changed",
+            deviceJson("call-microphone", "microphone", inputCount, initial = true), handle, deviceTimestamp()))
         facts
     }
 
     private fun inputDeviceFact(handle: String, initial: Boolean): V2BridgeFact {
         val inputCount = synchronized(deviceLock) { deviceInventory?.count { it.input }?.toDouble() }
-        return hostEvent(EventPayload.InputDeviceChanged(DeviceChangedPayload(
-            DeviceInfo("call-microphone", "microphone"), inputCount, deviceExtra(initial))),
-            handle, deviceTimestamp(), utf8Bytes("call-microphone", "microphone"))
+        return V2BridgeFacts.hostEventForCall("input_device_changed",
+            deviceJson("call-microphone", "microphone", inputCount, initial), handle, deviceTimestamp())
     }
 
     /** One submit per fact so one stale call handle cannot lose the rest of the observation. */
@@ -358,87 +366,117 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
     }
 
-    /** JS `media_permission` for one call's getUserMedia answer (contract host event; no 0.2.10 factory helper). */
-    private fun mediaPermission(value: Map<*, *>, timestamp: String?): V2BridgeFact {
-        val kind = when (value.string("kind")) {
-            "microphone" -> MediaPermissionKind.MICROPHONE
-            "camera" -> MediaPermissionKind.CAMERA
-            else -> error("Unsupported media_permission kind")
+    /**
+     * JS `network_changed`, built by the shared factory; a copy the host stamped with a
+     * handle is re-issued on that call's lease (B1 fan-out); without one it stays
+     * session-wide.
+     */
+    private fun networkChangedFact(value: Map<*, *>, timestamp: String?): V2BridgeFact {
+        val fact = V2BridgeFacts.networkChanged(value.string("network_type"),
+            value["online"] as? Boolean ?: error("Missing online"),
+            initial = value["initial"] as? Boolean ?: false, effectiveType = value.textOrNull("effective_type"),
+            downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
+            connectionType = value.textOrNull("connection_type"), timestamp = timestamp)
+        return when (val handle = value.stringOrNull("call_handle")) {
+            null -> fact
+            else -> V2BridgeFacts.forCall(fact, handle)
         }
+    }
+
+    /** JS `media_permission` for one call's getUserMedia answer (contract host event). */
+    private fun mediaPermissionFact(value: Map<*, *>, timestamp: String?): V2BridgeFact {
+        val kind = value.string("kind")
+        require(kind == "microphone" || kind == "camera") { "Unsupported media_permission kind" }
         val granted = value["granted"] as? Boolean ?: error("Missing granted")
         val failure = (value["error"] as? Map<*, *>)?.takeIf { !granted }?.let {
-            ErrorInfo(name = it.string("name"), message = it["message"] as? String ?: "", code = it.textOrNull("code"))
+            buildJsonObject {
+                put("name", JsonPrimitive(it.string("name")))
+                put("message", JsonPrimitive((it["message"] as? String) ?: ""))
+                it.textOrNull("code")?.let { code -> put("code", JsonPrimitive(code)) }
+            }
         }
         val extra = value.extra()
-        val bytes = utf8Bytes(failure?.name, failure?.message, failure?.code, extra?.toString())
-        return hostEvent(EventPayload.MediaPermission(MediaPermissionPayload(kind, granted,
-            value["after_recovery"] as? Boolean ?: false, failure, extra)), value.string("call_handle"), timestamp, bytes)
+        val json = buildJsonObject {
+            put("kind", JsonPrimitive(kind))
+            put("granted", JsonPrimitive(granted))
+            put("after_recovery", JsonPrimitive(value["after_recovery"] as? Boolean ?: false))
+            failure?.let { put("error", it) }
+            extra?.let { put("extra", it) }
+        }.toString()
+        return V2BridgeFacts.hostEventForCall("media_permission", json, value.string("call_handle"), timestamp)
     }
 
     /**
-     * KMP 0.2.10 builds contract host events only inside its own factories; the
-     * events it has no factory for (media_permission, socket_failed) are built
-     * here with the same internal fact type the factories return.
-     */
-    /** JS `socket_failed` for a connect attempt that never opened (contract host event; no 0.2.10 factory helper).
-     *
+     * JS `socket_failed` for a connect attempt that never opened (contract host event).
      * Like the JS SDK, a socket failure observed while a call is live is stamped with that
      * call's handle; the shared bridge then attributes it to the call lease.
      */
-    private fun socketFailed(value: Map<*, *>, timestamp: String?): V2BridgeFact {
+    private fun socketFailedFact(value: Map<*, *>, timestamp: String?): V2BridgeFact {
         val failure = value["error"] as? Map<*, *> ?: error("Missing error")
-        val info = CodedErrorInfo(name = failure.string("name"), message = failure["message"] as? String ?: "",
-            code = failure.string("code"))
-        val attempt = value.number("attempt").also { require(it >= 1 && it % 1 == 0.0) }
-        val willRetry = value["will_retry"] as? Boolean ?: error("Missing will_retry")
         val extra = value.extra()
-        val handle = value.stringOrNull("call_handle")
-        return hostEvent(EventPayload.SocketFailed(SocketFailedPayload(info, value.doubleOrNull("close_code"), attempt,
-            willRetry, extra)), handle, timestamp, utf8Bytes(info.name, info.message, info.code, extra?.toString()))
+        val json = buildJsonObject {
+            put("error", buildJsonObject {
+                put("name", JsonPrimitive(failure.string("name")))
+                put("message", JsonPrimitive((failure["message"] as? String) ?: ""))
+                put("code", JsonPrimitive(failure.string("code")))
+            })
+            value.doubleOrNull("close_code")?.let { put("close_code", JsonPrimitive(it)) }
+            put("attempt", JsonPrimitive(value.number("attempt")))
+            put("will_retry", JsonPrimitive(value["will_retry"] as? Boolean ?: error("Missing will_retry")))
+            extra?.let { put("extra", it) }
+        }.toString()
+        return when (val handle = value.stringOrNull("call_handle")) {
+            null -> V2BridgeFacts.hostEvent("socket_failed", json, timestamp)
+            else -> V2BridgeFacts.hostEventForCall("socket_failed", json, handle, timestamp)
+        }
     }
 
-    private fun utf8Bytes(vararg parts: String?): Int = parts.sumOf { it?.encodeToByteArray()?.size ?: 0 }
+    /**
+     * JS events the bridge never synthesizes (no bridge-derived equivalent). The host sends
+     * the JS-shaped payload and the 0.2.12 A1/A2 public factories decode it with the strict
+     * contract codec (unknown keys, missing required fields or wrong types throw), so the
+     * host cannot widen the wire contract. Same allowlist as the React Native bridge (#187).
+     * call_timings is the only call-scoped one and must name its call; the session events
+     * (session_timings, gateway_check_*) may carry an optional call handle — like the JS SDK,
+     * a session event observed while a call is live is stamped with that call.
+     */
+    private fun hostEventFact(value: Map<*, *>, timestamp: String?): V2BridgeFact {
+        val event = value.string("event")
+        val payload = value.string("payload")
+        require(event != "call_timings" || value.stringOrNull("call_handle") != null) {
+            "Host event scope mismatch"
+        }
+        return when (val handle = value.stringOrNull("call_handle")) {
+            null -> V2BridgeFacts.hostEvent(event, payload, timestamp)
+            else -> V2BridgeFacts.hostEventForCall(event, payload, handle, timestamp)
+        }
+    }
 
     /**
-     * JS events the 0.2.10 bridge never synthesizes (no V2BridgeFacts factory and no
-     * bridge-derived equivalent). The host sends the JS-shaped payload and it is decoded with
-     * the strict contract codec (unknown keys, missing required fields or wrong types throw),
-     * so the host cannot widen the wire contract. Same allowlist as the React Native bridge
-     * (#187). call_timings is the only call-scoped one and must name its call; the session
-     * events (session_timings, gateway_check_*) may carry an optional call handle — like the
-     * JS SDK, a session event observed while a call is live is stamped with that call.
+     * Optional `fields`/`extra` JSON maps on any fact map -> the 0.2.12 `withPayload`
+     * enrichment. Facts whose own decoding already consumes `extra` keep it (never applied
+     * twice).
      */
-    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
-    private val strictHostEvents: Map<String, (JsonObject) -> EventPayload> = mapOf(
-        "sdk_creation_started" to { EventPayload.SdkCreationStarted(V2Json.codec.decodeFromJsonElement(SdkCreationStartedPayload.serializer(), it)) },
-        "session_timings" to { EventPayload.SessionTimings(V2Json.codec.decodeFromJsonElement(SessionTimingsPayload.serializer(), it)) },
-        "gateway_check_started" to { EventPayload.GatewayCheckStarted(V2Json.codec.decodeFromJsonElement(GatewayCheckStartedPayload.serializer(), it)) },
-        "gateway_check_succeeded" to { EventPayload.GatewayCheckSucceeded(V2Json.codec.decodeFromJsonElement(GatewayCheckSucceededPayload.serializer(), it)) },
-        "gateway_check_failed" to { EventPayload.GatewayCheckFailed(V2Json.codec.decodeFromJsonElement(GatewayCheckFailedPayload.serializer(), it)) },
-        "call_timings" to { EventPayload.CallTimings(V2Json.codec.decodeFromJsonElement(CallTimingsPayload.serializer(), it)) },
+    private fun withPayloadFact(fact: V2BridgeFact, value: Map<*, *>): V2BridgeFact {
+        if (extraConsumingFactTypes.contains(value.stringOrNull("type"))) return fact
+        val fields = (value["fields"] as? Map<*, *>)?.takeIf { it.isNotEmpty() }?.toJsonString()
+        val extra = (value["extra"] as? Map<*, *>)?.takeIf { it.isNotEmpty() }?.toJsonString()
+        if (fields == null && extra == null) return fact
+        return V2BridgeFacts.withPayload(fact, fields, extra)
+    }
+
+    private fun Map<*, *>.toJsonString(): String = buildJsonObject {
+        forEach { (key, element) ->
+            require(key is String && key.length in 1..128)
+            put(key, toJsonElement(element))
+        }
+    }.toString()
+
+    private val extraConsumingFactTypes = setOf(
+        "mediaPermission", "socketFailed", "networkChanged",
+        "pushNotification", "callNotification", "pushAttachment",
+        "callAction", "pushRegistration", "pushDiagnostic",
     )
-
-    private fun strictHostEvent(event: String, callHandle: String?, payload: String, timestamp: String?): V2BridgeFact {
-        val build = strictHostEvents[event] ?: error("Unsupported V2 host event")
-        require(event != "call_timings" || callHandle != null) { "Host event scope mismatch" }
-        val bytes = payload.encodeToByteArray().size
-        require(bytes <= 16 * 1024) { "Host event too large" }
-        val json = Json.parseToJsonElement(payload) as? JsonObject ?: error("Host event payload must be an object")
-        return hostEvent(build(json), callHandle, timestamp, bytes)
-    }
-
-    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
-    private fun hostEvent(payload: EventPayload, handle: String?, timestamp: String?, encodedBytes: Int): V2BridgeFact =
-        V2BridgeFact.HostEvent(payload, handle, timestamp, encodedBytes)
-
-    /**
-     * B1: KMP builds shared session events (network_changed) as call-less host events. JS
-     * copies a shared event to every active call with its call_id, so a copy the host stamped
-     * with [handle] is re-issued on that call's lease; without a handle it stays session-wide.
-     */
-    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
-    private fun stampedWith(handle: String?, fact: V2BridgeFact): V2BridgeFact =
-        if (handle != null && fact is V2BridgeFact.HostEvent) fact.copy(handle = handle) else fact
 
     private val nativePushJson = Json { explicitNulls = false; encodeDefaults = false }
     /** Encodes a contract-typed payload and hands it to the shared KMP decoder/validator. */

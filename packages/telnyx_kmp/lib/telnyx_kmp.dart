@@ -246,6 +246,66 @@ final class TelnyxV2Fact {
   TelnyxV2Fact atCallHandle(String? callHandle) => callHandle == null
       ? this
       : TelnyxV2Fact._({..._value, 'callHandle': callHandle});
+
+  /// Enriches any fact with the contract-typed [fields] (schema payload
+  /// fields the KMP contract models) and [extra] (the telemetry's own keys,
+  /// copied to every split media record). The native bridge validates both
+  /// shapes; empty maps stay absent. Only keys the platform really reported
+  /// travel — this never widens the wire contract.
+  TelnyxV2Fact withPayload({
+    Map<String, Object?>? fields,
+    Map<String, Object?>? extra,
+  }) =>
+      TelnyxV2Fact._({
+        ..._value,
+        if (fields != null && fields.isNotEmpty) 'fields': fields,
+        if (extra != null && extra.isNotEmpty) 'extra': extra,
+      });
+
+  /// One call's Telnyx signaling identifiers, exactly as signaling reported
+  /// them; unknown values stay absent.
+  factory TelnyxV2Fact.callIdentifiers(
+    String callHandle, {
+    String? telnyxLegId,
+    String? telnyxSessionId,
+    String? sipCallId,
+    String? timestamp,
+  }) =>
+      TelnyxV2Fact._({
+        'type': 'callIdentifiers',
+        'call_handle': callHandle,
+        if (telnyxLegId != null && telnyxLegId.isNotEmpty)
+          'telnyx_leg_id': telnyxLegId,
+        if (telnyxSessionId != null && telnyxSessionId.isNotEmpty)
+          'telnyx_session_id': telnyxSessionId,
+        if (sipCallId != null && sipCallId.isNotEmpty) 'sip_call_id': sipCallId,
+        'timestamp': timestamp ?? _time(),
+      });
+
+  /// One peer-connection state observation: the JS state names the SDK
+  /// actually observed. Only the reported values travel; each value is
+  /// decoded by the shared bridge like JS `_peerArea`.
+  factory TelnyxV2Fact.peerStates(
+    String callHandle, {
+    String? signalingState,
+    String? iceConnectionState,
+    String? iceGatheringState,
+    String? connectionState,
+    String? timestamp,
+  }) =>
+      TelnyxV2Fact._({
+        'type': 'peerStates',
+        'call_handle': callHandle,
+        if (signalingState != null && signalingState.isNotEmpty)
+          'signaling_state': signalingState,
+        if (iceConnectionState != null && iceConnectionState.isNotEmpty)
+          'ice_connection_state': iceConnectionState,
+        if (iceGatheringState != null && iceGatheringState.isNotEmpty)
+          'ice_gathering_state': iceGatheringState,
+        if (connectionState != null && connectionState.isNotEmpty)
+          'connection_state': connectionState,
+        'timestamp': timestamp ?? _time(),
+      });
   factory TelnyxV2Fact.consoleLog(String level, String message) =>
       TelnyxV2Fact._({
         'type': 'consoleLog',
@@ -1203,6 +1263,16 @@ final class TelnyxV2Client {
     if (handle == null) throw StateError('Native V2 call returned no handle');
     return handle;
   }
+
+  /// Announces the login frame the SDK is about to send: the shared bridge
+  /// derives `login_started` (and the resume correlation) from it. [rpcId] is
+  /// the JSON-RPC id of that login frame; [resumeSessionId] only when the
+  /// login resumes a known signaling session.
+  Future<void> nextLogin(String? resumeSessionId, String rpcId) =>
+      _invoke<void>('nextLogin', {
+        'resumeSessionId': resumeSessionId,
+        'rpcId': rpcId,
+      });
 
   Future<void> updateSignalingContext({
     required int? generation,

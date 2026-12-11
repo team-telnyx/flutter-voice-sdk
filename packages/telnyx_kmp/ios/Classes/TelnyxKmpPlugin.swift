@@ -71,7 +71,9 @@ public final class TelnyxKmpPlugin: NSObject, FlutterPlugin {
             try await client.updateSignalingContext(generation: (args["generation"] as? NSNumber).map { KotlinLong(longLong: $0.int64Value) }, voiceSdkId: args["voiceSdkId"] as? String, serverSessionId: args["serverSessionId"] as? String, loginType: type)
         case "submit":
             guard let records = args["facts"] as? [[String: Any]], records.count <= 100 else { throw InvalidInput() }
-            try await client.submit(facts: records.map(fact))
+            try await client.submit(facts: records.map(withPayloadFact))
+        case "nextLogin":
+            try await client.nextLogin(resumeSessionId: args["resumeSessionId"] as? String, rpcId: try string(args, "rpcId"))
         case "capturedFrames": return try await client.capturedFrames()
         case "suspend": try await client.suspendTelemetry()
         case "resume": try await client.resumeTelemetry()
@@ -144,10 +146,21 @@ public final class TelnyxKmpPlugin: NSObject, FlutterPlugin {
         case "logEntry":
             return try factory.logEntry(level: string(record, "level"), message: string(record, "message"), timestamp: timestamp)
         case "networkChanged":
-            return try factory.networkChanged(networkType: string(record, "network_type"), online: boolean(record, "online"),
+            let change = try factory.networkChanged(networkType: string(record, "network_type"), online: boolean(record, "online"),
                 initial: (record["initial"] as? NSNumber)?.boolValue ?? false, effectiveType: try textOrNull(record, "effective_type"),
                 downlinkMbps: try doubleOrNull(record, "downlink_mbps"), trigger: try textOrNull(record, "trigger"),
                 connectionType: try textOrNull(record, "connection_type"), timestamp: timestamp)
+            if let handle = try textOrNull(record, "call_handle") { return try factory.forCall(change, callHandle: handle) }
+            return change
+        case "callIdentifiers":
+            return try factory.callIdentifiers(callHandle: try string(record, "call_handle"),
+                telnyxLegId: try textOrNull(record, "telnyx_leg_id"), telnyxSessionId: try textOrNull(record, "telnyx_session_id"),
+                sipCallId: try textOrNull(record, "sip_call_id"), timestamp: timestamp)
+        case "peerStates":
+            return try factory.peerStates(callHandle: try string(record, "call_handle"),
+                signalingState: try textOrNull(record, "signaling_state"), iceConnectionState: try textOrNull(record, "ice_connection_state"),
+                iceGatheringState: try textOrNull(record, "ice_gathering_state"), connectionState: try textOrNull(record, "connection_state"),
+                timestamp: timestamp)
         case "pushNotification":
             return try nativePush("push_notification", [
                 "stage": string(record, "stage"), "observation_source": string(record, "observationSource"),
@@ -189,6 +202,32 @@ public final class TelnyxKmpPlugin: NSObject, FlutterPlugin {
                 "observation_id": observationId(record), "extra": extraObject(from: record)], nil, timestamp)
         default: throw InvalidInput()
         }
+    }
+    /**
+     * Optional `fields`/`extra` JSON maps on any fact map -> the 0.2.12 `withPayload`
+     * enrichment. Facts whose own decoding already consumes `extra` keep it (never
+     * applied twice).
+     */
+    private func withPayloadFact(_ record: [String: Any]) throws -> V2BridgeFact {
+        let fact = try fact(record)
+        guard !Self.extraConsumingFactTypes.contains(record["type"] as? String ?? "") else { return fact }
+        let fields = try jsonMapOrNull(record, "fields")
+        let extra = try jsonMapOrNull(record, "extra")
+        if fields == nil && extra == nil { return fact }
+        return try factory.withPayload(fact, fieldsJson: fields, extraJson: extra)
+    }
+    private static let extraConsumingFactTypes: Set<String> = [
+        "mediaPermission", "socketFailed", "networkChanged",
+        "pushNotification", "callNotification", "pushAttachment",
+        "callAction", "pushRegistration", "pushDiagnostic",
+    ]
+    private func jsonMapOrNull(_ record: [String: Any], _ key: String) throws -> String? {
+        guard let raw = record[key] as? [String: Any], !raw.isEmpty else { return nil }
+        for (name, _) in raw where name.isEmpty || name.count > 128 { throw InvalidInput() }
+        guard JSONSerialization.isValidJSONObject(raw),
+              let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { throw InvalidInput() }
+        return json
     }
     private func pushContext(from record: [String: Any]) throws -> [String: Any]? {
         guard let context = record["push"] as? [String: Any] else { return nil }
