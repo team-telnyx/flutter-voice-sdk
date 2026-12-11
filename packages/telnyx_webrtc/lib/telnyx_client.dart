@@ -2458,6 +2458,12 @@ class TelnyxClient {
 
   void _handleNetworkLost() {
     _updateConnectionState(false);
+    // Confirmed offline: JS emits NETWORK_OFFLINE (48001) on the browser
+    // `offline` event and native Android on the confirmed drop.
+    emitStructuredErrorCode(
+      TelnyxErrorCodes.networkOffline,
+      message: 'Device is offline',
+    );
     for (var call in activeCalls().values) {
       call.callHandler.changeState(
         CallState.dropped.withNetworkReason(NetworkReason.networkLost),
@@ -2520,8 +2526,15 @@ class TelnyxClient {
         _handleNetworkReconnection(NetworkReason.networkSwitch);
       }
       ..onMessage = (_) {}
-      ..onClose = (_, __) {
-        if (_offlineRetryActive) _scheduleOfflineRetry(generation);
+      ..onClose = (int code, String reason) {
+        if (!_offlineRetryActive) return;
+        // A failed reconnect attempt is a WebSocket error in JS (`ws.onerror`
+        // -> WEBSOCKET_ERROR 45002) and native (OkHttp onFailure).
+        emitStructuredErrorCode(
+          TelnyxErrorCodes.webSocketError,
+          message: 'WebSocket connect failed [$code, $reason]',
+        );
+        _scheduleOfflineRetry(generation);
       }
       ..connect();
   }
@@ -5447,6 +5460,16 @@ class TelnyxClient {
     final connectionGeneration = _connectionGeneration;
 
     GlobalLogger(onReport: callReportV2Owner.consoleLog).i('WebSocket closed');
+    if (wasClean && WebSocketUtils.isTransportError(code)) {
+      // dart:io reports a transport failure (network loss) as a 1002 close,
+      // which the legacy classification counts as clean. Report it like the
+      // JS `ws.onerror` WEBSOCKET_ERROR without changing that classification
+      // (region fallback and reconnect behavior stay as they are).
+      emitStructuredErrorCode(
+        TelnyxErrorCodes.webSocketError,
+        message: 'WebSocket transport error [$code, $reason]',
+      );
+    }
     if (wasClean == false) {
       _telemetryRefreshOnOpen = true;
       GlobalLogger(
