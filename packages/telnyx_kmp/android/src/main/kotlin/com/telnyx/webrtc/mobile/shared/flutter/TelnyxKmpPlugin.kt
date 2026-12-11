@@ -1,5 +1,6 @@
 package com.telnyx.webrtc.mobile.shared.flutter
 
+import android.content.Context
 import com.telnyx.webrtc.mobile.shared.observability.api.v2.*
 import com.telnyx.webrtc.mobile.shared.observability.contract.v2.*
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -8,7 +9,12 @@ import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.json.*
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -22,8 +28,17 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var ingress: Channel<Request>? = null
     private var channel: MethodChannel? = null
     private val registry get() = AndroidV2BridgeFactory.registry
+    private var appContext: Context? = null
+    private var deviceObserver: V2AudioDeviceObserver? = null
+    private var configuredSession: String? = null
+    private val telemetrySuspended = AtomicBoolean(false)
+    private val liveCallHandles = ConcurrentHashMap.newKeySet<String>()
+    private val deviceLock = Any()
+    private var deviceInventory: List<V2AudioDevice>? = null
+    private var deviceOutput: V2AudioDevice? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        appContext = binding.applicationContext
         val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val queue = Channel<Request>(64)
         scope = owner; ingress = queue
@@ -62,17 +77,21 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private suspend fun execute(call: MethodCall): Any? {
         val args = call.arguments as? Map<*, *> ?: error("Expected argument map")
-        if (call.method == "configure") return registry.configure(V2BridgeConfiguration(
-            args.string("nativeClientKey"), args.string("sdkInstanceId"), args.string("sdkVersion"),
-            args.string("osVersion").ifEmpty { android.os.Build.VERSION.RELEASE }, "flutter", args.string("environment"), args.string("loginType"),
-            args["captureOnly"] as? Boolean ?: false, args["enabled"] as? Boolean ?: true))
+        if (call.method == "configure") {
+            val session = registry.configure(V2BridgeConfiguration(
+                args.string("nativeClientKey"), args.string("sdkInstanceId"), args.string("sdkVersion"),
+                args.string("osVersion").ifEmpty { android.os.Build.VERSION.RELEASE }, "flutter", args.string("environment"), args.string("loginType"),
+                args["captureOnly"] as? Boolean ?: false, args["enabled"] as? Boolean ?: true))
+            startDeviceObservation(session)
+            return session
+        }
         val session = args.string("session")
-        if (call.method == "shutdown") { registry.shutdown(session); return null }
+        if (call.method == "shutdown") { stopDeviceObservation(); registry.shutdown(session); return null }
         val client = registry.client(session)
         return when (call.method) {
-            "configureSip" -> { client.configureSipAt(args.string("login"), args.string("password"), args.string("timestamp")); null }
-            "configureAnonymous" -> { client.configureAnonymousAt(args.string("targetType"), args.string("targetId"), args.string("timestamp")); null }
-            "configureToken" -> { client.configureTokenAt(args.string("token"), args.string("timestamp")); null }
+            "configureSip" -> { telemetrySuspended.set(false); client.configureSipAt(args.string("login"), args.string("password"), args.string("timestamp")); null }
+            "configureAnonymous" -> { telemetrySuspended.set(false); client.configureAnonymousAt(args.string("targetType"), args.string("targetId"), args.string("timestamp")); null }
+            "configureToken" -> { telemetrySuspended.set(false); client.configureTokenAt(args.string("token"), args.string("timestamp")); null }
             "beginCall" -> if (args["replace"] == true) client.beginCall(args.string("callId")) else client.adoptCall(args.string("callId"))
             "signalingContext" -> {
                 val loginType = V2Json.codec.decodeFromJsonElement(LoginType.serializer(), JsonPrimitive(args.string("loginType")))
@@ -82,11 +101,37 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "submit" -> {
                 val facts = args["facts"] as? List<*> ?: error("Missing facts")
                 require(facts.size <= 100)
-                client.submit(facts.map { fact(it as? Map<*, *> ?: error("Expected fact")) }); null
+                val mapped = ArrayList<V2BridgeFact>(facts.size)
+                val startedHandles = ArrayList<String>()
+                var endedHandle: String? = null
+                for (raw in facts) {
+                    val map = raw as? Map<*, *> ?: error("Expected fact")
+                    when (map.string("type")) {
+                        "callStarted" -> if (!startedHandles.contains(map.string("callHandle"))) startedHandles.add(map.string("callHandle"))
+                        "callEnded" -> if (endedHandle == null) endedHandle = map.string("callHandle")
+                        "callEndedWithCause" -> if (endedHandle == null) endedHandle = map.string("call_handle")
+                    }
+                    mapped.add(fact(map))
+                }
+                val additions = ArrayList<V2BridgeFact>()
+                for (handle in startedHandles) {
+                    if (handle == endedHandle) continue
+                    if (mapped.size + additions.size >= 100) break
+                    additions.addAll(callStartDeviceFacts(handle))
+                }
+                if (additions.size > 0 && mapped.size + additions.size <= 100) {
+                    mapped.addAll(additions)
+                    client.submit(mapped)
+                } else {
+                    client.submit(mapped)
+                    if (additions.size > 0) client.submit(additions)
+                }
+                if (endedHandle != null) synchronized(deviceLock) { liveCallHandles.remove(endedHandle) }
+                null
             }
             "capturedFrames" -> client.capturedFrames()
-            "suspend" -> { client.suspendTelemetry(); null }
-            "resume" -> { client.resumeTelemetry(); null }
+            "suspend" -> { telemetrySuspended.set(true); client.suspendTelemetry(); null }
+            "resume" -> { telemetrySuspended.set(false); client.resumeTelemetry(); null }
             else -> error("Unsupported V2 method")
         }
     }
@@ -179,6 +224,137 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 value.stringOrNull("reason"), value.numberOrNull("durationMs"), value.stringOrNull("errorCode"),
                 value.stringOrNull("action"), value.pushContext(), value.observationId(), value.extra()), null, timestamp)
             else -> error("Unsupported semantic fact")
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Native audio device observation (JS session `device_list_changed` /
+    // `output_device_changed` and per-call `input_device_changed` /
+    // `output_device_changed`), mirroring the native SDK's observer.
+    // ---------------------------------------------------------------------------
+
+    private fun startDeviceObservation(session: String) {
+        val context = appContext ?: return
+        stopDeviceObservation()
+        configuredSession = session
+        val observer = V2AudioDeviceObserver(context, object : V2AudioDeviceObserver.Sink {
+            override fun inventoryChanged(
+                devices: List<V2AudioDevice>,
+                added: List<V2AudioDevice>,
+                removed: List<V2AudioDevice>
+            ) {
+                synchronized(deviceLock) { deviceInventory = devices }
+                emitDeviceInventory(devices, added, removed)
+            }
+
+            override fun outputChanged(device: V2AudioDevice?) {
+                val changed = synchronized(deviceLock) {
+                    if (deviceOutput == device) null else device.also { deviceOutput = device }
+                }
+                if (changed != null) emitDeviceOutput(changed)
+            }
+        })
+        deviceObserver = observer
+        observer.start()
+    }
+
+    private fun stopDeviceObservation() {
+        deviceObserver?.stop()
+        deviceObserver = null
+        configuredSession = null
+        synchronized(deviceLock) {
+            deviceInventory = null
+            deviceOutput = null
+        }
+        liveCallHandles.clear()
+    }
+
+    private fun listedDevice(device: V2AudioDevice) = ListedDevice(
+        device.id, device.label,
+        if (device.input) DeviceKind.AUDIOINPUT else DeviceKind.AUDIOOUTPUT
+    )
+
+    /** KMP 0.2.10's DeviceChangedPayload has no `initial` field; it rides `extra` until the shared module exposes it. */
+    private fun deviceExtra(initial: Boolean): JsonObject = buildJsonObject { put("initial", JsonPrimitive(initial)) }
+
+    private fun deviceTimestamp(): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date())
+
+    private fun emitDeviceInventory(
+        devices: List<V2AudioDevice>,
+        added: List<V2AudioDevice>,
+        removed: List<V2AudioDevice>
+    ) {
+        if (telemetrySuspended.get()) return
+        val session = configuredSession ?: return
+        val listed = devices.take(128).map(::listedDevice)
+        val bytes = utf8Bytes(*listed.flatMap { listOf(it.id, it.label) }.toTypedArray())
+        val sessionWide = listOf(
+            hostEvent(EventPayload.DeviceListChanged(DeviceListChangedPayload(listed,
+                added.map(::listedDevice), removed.map(::listedDevice))), null, deviceTimestamp(), bytes)
+        )
+        val perCall = liveCallHandles.map { handle ->
+            handle to inputDeviceFact(handle, initial = false)
+        }
+        submitDeviceFacts(session, sessionWide, perCall)
+    }
+
+    private fun emitDeviceOutput(device: V2AudioDevice) {
+        if (telemetrySuspended.get()) return
+        val session = configuredSession ?: return
+        val outputCount = synchronized(deviceLock) { deviceInventory?.count { !it.input } }
+        val sessionWide = listOf(
+            hostEvent(EventPayload.OutputDeviceChanged(DeviceChangedPayload(DeviceInfo(device.id, device.label))),
+                null, deviceTimestamp(), utf8Bytes(device.id, device.label))
+        )
+        val perCall = liveCallHandles.map { handle ->
+            handle to hostEvent(EventPayload.OutputDeviceChanged(DeviceChangedPayload(
+                DeviceInfo(device.id, device.label), outputCount?.toDouble(), deviceExtra(initial = false))),
+                handle, deviceTimestamp(), utf8Bytes(device.id, device.label))
+        }
+        submitDeviceFacts(session, sessionWide, perCall)
+    }
+
+    /** Per-call initial device facts, appended to the batch that submits `callStarted`. */
+    private fun callStartDeviceFacts(handle: String): List<V2BridgeFact> = synchronized(deviceLock) {
+        if (telemetrySuspended.get() || !liveCallHandles.add(handle)) return@synchronized emptyList()
+        val inputCount = deviceInventory?.count { it.input }?.toDouble()
+        val outputCount = deviceInventory?.count { !it.input }?.toDouble()
+        val facts = ArrayList<V2BridgeFact>(2)
+        deviceOutput?.let { device ->
+            facts.add(hostEvent(EventPayload.OutputDeviceChanged(DeviceChangedPayload(
+                DeviceInfo(device.id, device.label), outputCount, deviceExtra(initial = true))),
+                handle, deviceTimestamp(), utf8Bytes(device.id, device.label)))
+        }
+        facts.add(hostEvent(EventPayload.InputDeviceChanged(DeviceChangedPayload(
+            DeviceInfo("call-microphone", "microphone"), inputCount, deviceExtra(initial = true))),
+            handle, deviceTimestamp(), utf8Bytes("call-microphone", "microphone")))
+        facts
+    }
+
+    private fun inputDeviceFact(handle: String, initial: Boolean): V2BridgeFact {
+        val inputCount = synchronized(deviceLock) { deviceInventory?.count { it.input }?.toDouble() }
+        return hostEvent(EventPayload.InputDeviceChanged(DeviceChangedPayload(
+            DeviceInfo("call-microphone", "microphone"), inputCount, deviceExtra(initial))),
+            handle, deviceTimestamp(), utf8Bytes("call-microphone", "microphone"))
+    }
+
+    /** One submit per fact so one stale call handle cannot lose the rest of the observation. */
+    private fun submitDeviceFacts(
+        session: String,
+        sessionWide: List<V2BridgeFact>,
+        perCall: List<Pair<String, V2BridgeFact>>
+    ) {
+        val owner = scope ?: return
+        owner.launch {
+            val client = try { registry.client(session) } catch (_: Exception) { return@launch }
+            for (fact in sessionWide) {
+                try { client.submit(listOf(fact)) } catch (_: Exception) {}
+            }
+            for ((_, fact) in perCall) {
+                try { client.submit(listOf(fact)) } catch (_: Exception) {}
+            }
         }
     }
 
@@ -351,6 +527,8 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         ingress?.close(); ingress = null
         requests.values.toList().forEach { it.error("call_report_v2_detached", "Native V2 bridge detached", null) }
         requests.clear()
+        stopDeviceObservation()
+        appContext = null
         (scope?.coroutineContext?.get(Job) as? CompletableJob)?.complete(); scope = null
         // Explicit shutdown only: native owners survive background isolate/engine transitions.
     }
