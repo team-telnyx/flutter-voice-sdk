@@ -2366,22 +2366,143 @@ class Peer {
     _reportV2LocalCandidate(candidate);
   }
 
+  /// The bound wait for the peer-connection stats lookup that resolves the
+  /// STUN/TURN server url (and the relay protocol) of a gathered srflx/relay
+  /// candidate. On expiry the fact is emitted without the server detail.
+  static const Duration _v2CandidateStatsWait = Duration(seconds: 1);
+
   void _reportV2LocalCandidate(RTCIceCandidate candidate) {
     final binding =
         _v2Binding ?? _txClient.calls[_v2CallId]?.callReportV2Binding;
     final line = candidate.candidate;
     if (binding == null || line == null || line.isEmpty) return;
     _v2IceGatheringStartedAt ??= DateTime.now().toUtc();
+    if (!_v2CandidateLineUsesServer(line)) {
+      // Host candidates never carry a url, like JS.
+      _emitV2LocalCandidate(binding, candidate, line);
+      return;
+    }
+    // srflx/relay candidates carry the STUN/TURN url (and, relay only, the
+    // relay protocol) in the peer connection's local-candidate stats report;
+    // resolve it with a bounded wait and emit without it on any failure.
+    unawaited(() async {
+      ({String? url, String? relayProtocol})? detail;
+      try {
+        detail = await _v2LocalCandidateServerDetail(line);
+      } catch (_) {
+        detail = const (url: null, relayProtocol: null);
+      }
+      _emitV2LocalCandidate(
+        binding,
+        candidate,
+        line,
+        url: detail?.url,
+        relayProtocol: detail?.relayProtocol,
+      );
+    }());
+  }
+
+  void _emitV2LocalCandidate(
+    CallReportV2Call binding,
+    RTCIceCandidate candidate,
+    String line, {
+    String? url,
+    String? relayProtocol,
+  }) {
     binding.iceCandidate(
       _v2PeerEpoch,
       candidateLine: line,
       side: 'local',
+      url: url,
+      relayProtocol: relayProtocol,
       signaled: true,
       sinceGatheringStartedMs: _v2SinceGatheringStartedMs,
       sdpMid: candidate.sdpMid,
       sdpMLineIndex: candidate.sdpMLineIndex,
       iceGatheringState: _v2IceGatheringStateName,
     );
+  }
+
+  /// Whether the candidate line reports a server-reflexive or relayed
+  /// candidate (the only local types whose STUN/TURN url the stats can
+  /// provide; host candidates never carry one, like JS).
+  static bool _v2CandidateLineUsesServer(String line) {
+    final lowered = line.toLowerCase();
+    return lowered.contains('typ srflx') || lowered.contains('typ relay');
+  }
+
+  /// The candidate line members needed to find the matching local-candidate
+  /// stats report: address, port, protocol and type. Null when the line does
+  /// not carry the standard SDP shape.
+  static (
+    String address,
+    int port,
+    String? protocol,
+    String type,
+  )? _v2ParseCandidateLine(String line) {
+    final tokens = line.trim().split(RegExp(r'\s+'));
+    final typIndex = tokens.indexOf('typ');
+    if (typIndex < 3 || tokens.length <= typIndex + 1) return null;
+    final address = tokens[typIndex - 2];
+    final port = int.tryParse(tokens[typIndex - 1]);
+    if (address.isEmpty || port == null) return null;
+    String? protocol;
+    for (final token in tokens.take(typIndex - 2)) {
+      final lowered = token.toLowerCase();
+      if (lowered == 'udp' || lowered == 'tcp') protocol = lowered;
+    }
+    return (address, port, protocol, tokens[typIndex + 1]);
+  }
+
+  /// The STUN/TURN server url (and, relay only, the relay protocol) of the
+  /// gathered candidate, read from the peer connection's local-candidate
+  /// stats report matching the candidate line. Empty results on timeout or
+  /// missing stats; null on any lookup failure. Either way the fact still
+  /// leaves without the server detail.
+  Future<({String? url, String? relayProtocol})?> _v2LocalCandidateServerDetail(
+      String line) async {
+    final parsed = _v2ParseCandidateLine(line);
+    if (parsed == null) return const (url: null, relayProtocol: null);
+    final connection = peerConnection;
+    if (connection == null) return const (url: null, relayProtocol: null);
+    final List<StatsReport> reports;
+    try {
+      reports = await connection.getStats().timeout(
+            _v2CandidateStatsWait,
+            onTimeout: () => const [],
+          );
+    } catch (_) {
+      return null;
+    }
+    for (final report in reports) {
+      if (report.type != 'local-candidate') continue;
+      final values = report.values;
+      final ip = values['ip'] ?? values['address'];
+      final port = values['port'];
+      if (ip is! String ||
+          ip.isEmpty ||
+          ip != parsed.$1 ||
+          port is! num ||
+          port.toDouble() != parsed.$2.toDouble()) {
+        continue;
+      }
+      final protocol = values['protocol'];
+      if (protocol is String &&
+          protocol.isNotEmpty &&
+          parsed.$3 != null &&
+          protocol.toLowerCase() != parsed.$3) {
+        continue;
+      }
+      final rawUrl = values['url'];
+      final url = rawUrl is String && rawUrl.isNotEmpty ? rawUrl : null;
+      String? relayProtocol;
+      if (parsed.$4 == 'relay') {
+        final raw = values['relayProtocol'] ?? values['relay_protocol'];
+        if (raw is String && raw.isNotEmpty) relayProtocol = raw;
+      }
+      return (url: url, relayProtocol: relayProtocol);
+    }
+    return const (url: null, relayProtocol: null);
   }
 
   /// The call's final stats observation state, as the `call_ended` extra

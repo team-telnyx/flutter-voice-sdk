@@ -210,6 +210,25 @@ class _FakePeerConnection extends RTCPeerConnection {
         'priority': 100,
         'foundation': 'foundation-1',
       }),
+      StatsReport('local-srflx-stats', 'local-candidate', 0, {
+        'candidateType': 'srflx',
+        'protocol': 'udp',
+        'ip': '203.0.113.9',
+        'port': 55001,
+        'priority': 300,
+        'foundation': 'foundation-3',
+        'url': 'stun:stun.telnyx.com:3478',
+      }),
+      StatsReport('local-relay-stats', 'local-candidate', 0, {
+        'candidateType': 'relay',
+        'protocol': 'udp',
+        'ip': '198.51.100.77',
+        'port': 55002,
+        'priority': 400,
+        'foundation': 'foundation-4',
+        'relayProtocol': 'udp',
+        'url': 'turn:turn.telnyx.com:3478?transport=udp',
+      }),
       StatsReport('remote-1', 'remote-candidate', 0, {
         'candidateType': 'srflx',
         'protocol': 'udp',
@@ -304,6 +323,58 @@ void main() {
         facts.where((f) => f['type'] == 'iceCandidate').cast<Map>().toList();
     expect(remote.single['side'], 'remote');
     expect(remote.single['candidate_line'], contains('typ srflx'));
+    client.dispose();
+  });
+
+  test('local srflx/relay candidates carry the stats url and relay protocol',
+      () async {
+    final client = _ConnectedClient(
+        const CallReportV2Options(captureOnly: true, sdkInstanceId: 'ice-url'));
+    final handler = CallHandler((_) {}, null);
+    final call =
+        Call(_Socket(), client, 'session', '', '', handler, () {}, false);
+    handler.call = call;
+    call.callId = 'ice-url-call';
+    final peer = _ReportingPeer(_Socket(), client, _FakePeerConnection());
+    final binding = call.callReportV2Binding!;
+    final epoch = binding.peerCreated();
+    peer.bindV2ForTest(binding, epoch: epoch);
+    peer.reportV2LocalIceCandidate(RTCIceCandidate(
+        'candidate:1 1 udp 1694498815 203.0.113.9 55001 typ srflx generation 0',
+        '0',
+        0));
+    peer.reportV2LocalIceCandidate(RTCIceCandidate(
+        'candidate:2 1 udp 41885439 198.51.100.77 55002 typ relay raddr 203.0.113.9 rport 55001 generation 0',
+        '0',
+        0));
+    peer.reportV2LocalIceCandidate(RTCIceCandidate(
+        'candidate:3 1 udp 2130706431 192.168.1.4 51000 typ host generation 0',
+        '0',
+        0));
+    await pumpEventQueue();
+    await client.callReportV2Owner.capturedFrames();
+    final facts = nativeCalls
+        .where((c) => c.method == 'submit')
+        .expand((c) => (c.arguments as Map)['facts'] as List)
+        .whereType<Map>()
+        .where((f) => f['type'] == 'iceCandidate' && f['side'] == 'local')
+        .toList();
+    expect(facts, hasLength(3), reason: facts.toString());
+    final byType = <String, Map>{};
+    for (final fact in facts) {
+      final line = fact['candidate_line'] as String;
+      byType[line.contains('typ srflx')
+          ? 'srflx'
+          : line.contains('typ relay')
+              ? 'relay'
+              : 'host'] = fact;
+    }
+    expect(byType['srflx']?['url'], 'stun:stun.telnyx.com:3478');
+    expect(byType['srflx']?.containsKey('relay_protocol'), isFalse);
+    expect(byType['relay']?['url'], 'turn:turn.telnyx.com:3478?transport=udp');
+    expect(byType['relay']?['relay_protocol'], 'udp');
+    // Host candidates never carry a url, like JS.
+    expect(byType['host']?.containsKey('url'), isFalse);
     client.dispose();
   });
 }

@@ -248,6 +248,8 @@ final class CallReportV2Call {
     int peer, {
     required String candidateLine,
     required String side,
+    String? url,
+    String? relayProtocol,
     bool? signaled,
     double? sinceGatheringStartedMs,
     String? sdpMid,
@@ -260,6 +262,8 @@ final class CallReportV2Call {
         handle,
         candidateLine: candidateLine,
         side: side,
+        url: url,
+        relayProtocol: relayProtocol,
         signaled: signaled,
         sinceGatheringStartedMs: sinceGatheringStartedMs,
         sdpMid: sdpMid,
