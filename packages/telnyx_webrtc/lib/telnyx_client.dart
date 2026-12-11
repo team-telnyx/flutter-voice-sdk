@@ -2046,6 +2046,7 @@ class TelnyxClient {
   bool get reportingCustomIceServers =>
       (_storedCredentialConfig ?? _storedTokenConfig)?.iceServers?.isNotEmpty ==
       true;
+
   /// V2 Call Report connect chain start (JS SessionTelemetry): the first
   /// connect reports `sdk_creation_started` with the SDK options and the
   /// redacted client options; every connect opens a `session_timings` chain.
@@ -4384,6 +4385,8 @@ class TelnyxClient {
     inviteCall.callId = const Uuid().v4();
     final base64State = base64.encode(utf8.encode(clientState));
     updateCall(inviteCall);
+    // The outbound call's SIP identity is known from creation.
+    inviteCall.reportV2Identifiers();
 
     // Start latency tracking for outbound call
     latencyTracker.startCallTracking(
@@ -4544,6 +4547,11 @@ class TelnyxClient {
       ..telnyxLegId ??= invite.telnyxLegId
       ..resolvedDatacenter ??= invite.variables?.freeSWITCHSwitchname ??
           invite.variables?.freeSWITCHHostname;
+
+    // JS parity: the accept began (the call rings) and the signaling
+    // identifiers the invite carried are now known.
+    answerCall.callReportV2Binding?.answering();
+    answerCall.reportV2Identifiers();
 
     // Start latency tracking for inbound call
     latencyTracker
@@ -6114,6 +6122,8 @@ class TelnyxClient {
                         invite.inviteParams?.calleeIdNumber
                     ..callId = invite.inviteParams?.callID;
                   updateCall(offerCall);
+                  // JS parity: the inbound call's state path starts at new.
+                  offerCall.callReportV2Binding?.created();
 
                   // Register the incoming call with CallManager so the app can
                   // query callManager.hasActiveCall to decide how to handle it.
@@ -6241,6 +6251,9 @@ class TelnyxClient {
                     ..speakerPhone =
                         wasSpeakerPhoneEnabled; // Preserve the state
                   updateCall(offerCall);
+                  // The reattached leg keeps the identifiers the original
+                  // call learned from signaling.
+                  offerCall.reportV2Identifiers();
 
                   // The backend re-attached this call. Resolve a pending
                   // recovery reattach, then retire the replaced
@@ -6330,6 +6343,7 @@ class TelnyxClient {
                             .inviteParams?.variables?.freeSWITCHSwitchname ??
                         inviteAnswer
                             .inviteParams?.variables?.freeSWITCHHostname;
+                  answerCall.reportV2Identifiers();
                   answerCall.peerConnection?.setResolvedCallReportConnection(
                     dc: answerCall.resolvedDatacenter,
                   );
@@ -6500,6 +6514,7 @@ class TelnyxClient {
                     ..resolvedDatacenter ??=
                         ringing.inviteParams?.variables?.freeSWITCHSwitchname ??
                             ringing.inviteParams?.variables?.freeSWITCHHostname;
+                  ringingCall.reportV2Identifiers();
                   ringingCall.peerConnection?.setResolvedCallReportConnection(
                     dc: ringingCall.resolvedDatacenter,
                   );

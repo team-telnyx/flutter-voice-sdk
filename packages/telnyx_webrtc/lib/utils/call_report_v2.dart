@@ -134,9 +134,104 @@ final class CallReportV2Call {
 
   int peerCreated() {
     final epoch = ++_peer;
+    _peerStates.clear();
     if (valid && !_ending)
       _fact((handle) => TelnyxV2Fact.peerCreated(handle), critical: true);
     return epoch;
+  }
+
+  /// The peer connection's last observed states, keyed by the JS state kind;
+  /// each `peer_states` observation carries every state observed so far for
+  /// this peer epoch, so the shared bridge always sees the current tuple.
+  final Map<String, String> _peerStates = {};
+
+  /// One peer state observation (JS `_peerArea` vocabulary): only the values
+  /// the peer connection really reported travel; each observation carries the
+  /// full current tuple of the states seen so far on this peer epoch.
+  void peerStates(
+    int peer, {
+    String? signalingState,
+    String? iceConnectionState,
+    String? iceGatheringState,
+    String? connectionState,
+  }) {
+    if (!acceptingState || peer != _peer) return;
+    var changed = false;
+    void observe(String? value, String kind) {
+      if (value == null || value.isEmpty || _peerStates[kind] == value) return;
+      _peerStates[kind] = value;
+      changed = true;
+    }
+
+    observe(signalingState, 'signaling_state');
+    observe(iceConnectionState, 'ice_connection_state');
+    observe(iceGatheringState, 'ice_gathering_state');
+    observe(connectionState, 'connection_state');
+    if (!changed) return;
+    // Snapshot at observation time: the fact is built after the native round
+    // trip, so a later observation must not leak into this one.
+    final snapshot = Map<String, String>.of(_peerStates);
+    _fact(
+      (handle) => TelnyxV2Fact.peerStates(
+        handle,
+        signalingState: snapshot['signaling_state'],
+        iceConnectionState: snapshot['ice_connection_state'],
+        iceGatheringState: snapshot['ice_gathering_state'],
+        connectionState: snapshot['connection_state'],
+      ),
+    );
+  }
+
+  /// The Telnyx signaling identifiers observed for this call, reported each
+  /// time one becomes known (never invented; absent stays absent).
+  final Map<String, String> _identifiers = {};
+
+  void callIdentifiers({
+    String? telnyxLegId,
+    String? telnyxSessionId,
+    String? sipCallId,
+  }) {
+    if (!acceptingState) return;
+    var changed = false;
+    void consider(String? value, String key) {
+      if (value == null || value.isEmpty) return;
+      if (_identifiers[key] == value) return;
+      _identifiers[key] = value;
+      changed = true;
+    }
+
+    consider(telnyxLegId, 'telnyx_leg_id');
+    consider(telnyxSessionId, 'telnyx_session_id');
+    consider(sipCallId, 'sip_call_id');
+    if (!changed) return;
+    // Snapshot at observation time: the fact is built after the native round
+    // trip, so a later identifier must not leak into this one.
+    final snapshot = Map<String, String>.of(_identifiers);
+    _fact(
+      (handle) => TelnyxV2Fact.callIdentifiers(
+        handle,
+        telnyxLegId: snapshot['telnyx_leg_id'],
+        telnyxSessionId: snapshot['telnyx_session_id'],
+        sipCallId: snapshot['sip_call_id'],
+      ),
+    );
+  }
+
+  /// JS call_state `answering`: the inbound call's accept began. Reported
+  /// only while the call rings (never for outbound calls, recovering legs or
+  /// calls already past ringing).
+  void answering() {
+    if (!acceptingState || outbound) return;
+    if (_lastNonTerminalWireState != V2CallState.ringing) return;
+    wireState(V2CallState.answering);
+  }
+
+  /// JS call_state `new`: the call lease exists and nothing else was observed
+  /// yet (the first state of every non-recovered call). Never reported for a
+  /// recovered leg.
+  void created() {
+    if (!acceptingState || recoveredLeg) return;
+    wireState(V2CallState.newCall);
   }
 
   void iceConnectionState(int peer, String state) {
@@ -265,8 +360,9 @@ final class CallReportV2Call {
     _timingsSent = true;
     _timingsFallbackTimer?.cancel();
     _timingsFallbackTimer = null;
-    _fact((handle) =>
-        TelnyxV2Fact.hostEvent('call_timings', timingsPayload(complete: complete), callHandle: handle));
+    _fact((handle) => TelnyxV2Fact.hostEvent(
+        'call_timings', timingsPayload(complete: complete),
+        callHandle: handle));
   }
 
   void state(CallState state) {
@@ -425,8 +521,7 @@ final class CallReportV2Call {
 /// (negative when the line itself is dropped); the summary is emitted when
 /// the bucket refills, right before the line that consumed it.
 final class V2LogRateCap {
-  V2LogRateCap({this.capacity = 100, this.perSecond = 50})
-      : tokens = capacity;
+  V2LogRateCap({this.capacity = 100, this.perSecond = 50}) : tokens = capacity;
 
   final int capacity;
   final int perSecond;
@@ -1322,8 +1417,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         null => ('Error', ''),
         String() => (_domExceptionName(error) ?? 'Error', error),
         _ => (
-            _domExceptionName(error.toString()) ??
-                error.runtimeType.toString(),
+            _domExceptionName(error.toString()) ?? error.runtimeType.toString(),
             error.toString(),
           ),
       };
@@ -1370,6 +1464,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     _submit(TelnyxV2Fact.socketOpened(url));
     _timeline?.socketOpened();
   }
+
   void socketClosed({
     int? code,
     String? reason,
@@ -1521,6 +1616,7 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     // JS: right after each client_ready, the connect chain's step times.
     _timeline?.clientReady();
   }
+
   void gateway(String state) => _submit(TelnyxV2Fact.gateway(state));
 
   void signalingContext(

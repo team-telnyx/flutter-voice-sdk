@@ -436,6 +436,16 @@ class Call {
   /// Telnyx leg identifier received from signaling.
   String? telnyxLegId;
 
+  /// Reports this call's signaling identifiers to the V2 report once known
+  /// (never invented; the identifiers signaling actually provided).
+  void reportV2Identifiers() {
+    callReportV2Binding?.callIdentifiers(
+      telnyxLegId: telnyxLegId,
+      telnyxSessionId: telnyxSessionId,
+      sipCallId: callId,
+    );
+  }
+
   /// Authoritative signaling datacenter retained across ATTACH recovery.
   String? resolvedDatacenter;
 

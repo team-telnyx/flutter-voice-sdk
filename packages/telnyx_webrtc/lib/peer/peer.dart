@@ -49,6 +49,43 @@ typedef GetUserMediaFn = Future<MediaStream> Function(
   Map<String, dynamic> constraints,
 );
 
+/// JS vocabulary for the peer-connection states, as reported by
+/// flutter_webrtc. Unknown values collapse to null (never invented).
+const Map<RTCIceConnectionState, String> iceConnectionStates = {
+  RTCIceConnectionState.RTCIceConnectionStateNew: 'new',
+  RTCIceConnectionState.RTCIceConnectionStateChecking: 'checking',
+  RTCIceConnectionState.RTCIceConnectionStateCompleted: 'completed',
+  RTCIceConnectionState.RTCIceConnectionStateConnected: 'connected',
+  RTCIceConnectionState.RTCIceConnectionStateFailed: 'failed',
+  RTCIceConnectionState.RTCIceConnectionStateDisconnected: 'disconnected',
+  RTCIceConnectionState.RTCIceConnectionStateClosed: 'closed',
+};
+const Map<RTCSignalingState, String> signalingStates = {
+  RTCSignalingState.RTCSignalingStateStable: 'stable',
+  RTCSignalingState.RTCSignalingStateHaveLocalOffer: 'have-local-offer',
+  RTCSignalingState.RTCSignalingStateHaveRemoteOffer: 'have-remote-offer',
+  RTCSignalingState.RTCSignalingStateHaveLocalPrAnswer: 'have-local-pranswer',
+  RTCSignalingState.RTCSignalingStateHaveRemotePrAnswer: 'have-remote-pranswer',
+  RTCSignalingState.RTCSignalingStateClosed: 'closed',
+};
+const Map<RTCIceGatheringState, String> iceGatheringStates = {
+  RTCIceGatheringState.RTCIceGatheringStateNew: 'new',
+  RTCIceGatheringState.RTCIceGatheringStateGathering: 'gathering',
+  RTCIceGatheringState.RTCIceGatheringStateComplete: 'complete',
+};
+const Map<RTCPeerConnectionState, String> peerConnectionStates = {
+  RTCPeerConnectionState.RTCPeerConnectionStateNew: 'new',
+  RTCPeerConnectionState.RTCPeerConnectionStateConnecting: 'connecting',
+  RTCPeerConnectionState.RTCPeerConnectionStateConnected: 'connected',
+  RTCPeerConnectionState.RTCPeerConnectionStateDisconnected: 'disconnected',
+  RTCPeerConnectionState.RTCPeerConnectionStateFailed: 'failed',
+  RTCPeerConnectionState.RTCPeerConnectionStateClosed: 'closed',
+};
+
+/// The JS name for a peer state, null for values the contract does not model.
+String? peerV2StateName<E extends Object>(Map<E, String> names, E state) =>
+    names[state];
+
 /// Represents a peer in the WebRTC communication.
 class Peer {
   /// Optional override for `getUserMedia`, used to exercise the media-permission
@@ -1361,6 +1398,10 @@ class Peer {
     final reportingEpoch = _v2PeerEpoch;
     final reportingBinding = _v2Binding;
     peerConnection?.onIceConnectionState = (state) {
+      reportingBinding?.peerStates(
+        reportingEpoch,
+        iceConnectionState: peerV2StateName(iceConnectionStates, state),
+      );
       reportingBinding?.iceConnectionState(reportingEpoch,
           state.name.replaceFirst("RTCIceConnectionState", "").toLowerCase());
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
@@ -1471,6 +1512,10 @@ class Peer {
     };
 
     peerConnection?.onConnectionState = (state) {
+      reportingBinding?.peerStates(
+        reportingEpoch,
+        connectionState: peerV2StateName(peerConnectionStates, state),
+      );
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Peer Connection State change :: $state');
       CallTimingBenchmark.mark('peer_state_${state.name}');
@@ -1480,8 +1525,8 @@ class Peer {
         // DTLS handshake starts during peer connection connecting phase
         _txClient.latencyTracker
             .markCallMilestone(callId, LatencyTracker.milestoneDtlsConnecting);
-        _txClient.latencyTracker.markCallMilestone(
-            callId, LatencyTracker.milestonePeerConnecting);
+        _txClient.latencyTracker
+            .markCallMilestone(callId, LatencyTracker.milestonePeerConnecting);
       } else if (state ==
           RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         final Call? currentCall = _txClient.calls[callId];
@@ -1514,6 +1559,10 @@ class Peer {
     };
 
     peerConnection?.onSignalingState = (state) {
+      reportingBinding?.peerStates(
+        reportingEpoch,
+        signalingState: peerV2StateName(signalingStates, state),
+      );
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: Signaling State change :: $state');
       // Log to call report
@@ -1524,10 +1573,13 @@ class Peer {
     };
 
     peerConnection?.onIceGatheringState = (state) {
+      final gatheringName = peerV2StateName(iceGatheringStates, state);
+      reportingBinding?.peerStates(
+        reportingEpoch,
+        iceGatheringState: gatheringName,
+      );
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: ICE Gathering State change :: $state');
-      final gatheringName =
-          state.name.replaceFirst('RTCIceGatheringState', '').toLowerCase();
       if (gatheringName == 'gathering') {
         _v2IceGatheringStateName = gatheringName;
         _v2IceGatheringStartedAt ??= DateTime.now().toUtc();
