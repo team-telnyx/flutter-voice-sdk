@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart';
 import 'package:telnyx_kmp/telnyx_kmp.dart';
 import 'package:telnyx_webrtc/config.dart';
@@ -926,6 +927,60 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       );
     });
   }
+
+  /// Whether the native bridge maps the contract host-event facts
+  /// (`mediaPermission`, `socketFailed`). Only the Android plugin does; the
+  /// iOS bridge would reject them, so they are not sent there.
+  @visibleForTesting
+  bool hostEventFacts = defaultTargetPlatform == TargetPlatform.android;
+
+  /// One `media_permission` answer for [callId]'s own getUserMedia, like JS
+  /// `CallTelemetry.onMediaAccess` -> `SessionTelemetry.mediaAccess`: kind
+  /// `microphone` (the SDK only asks for audio), granted unless [error] is
+  /// set, `after_recovery` on the media-permission recovery retry. A denial
+  /// carries the platform error's name/message and the SDK [errorCode]
+  /// (42001 permission denied, 42003 otherwise); [constraints] travel under
+  /// `extra.constraints` like JS.
+  void mediaPermission({
+    String? callId,
+    required bool granted,
+    bool afterRecovery = false,
+    Object? error,
+    int? errorCode,
+    Map<String, Object?>? constraints,
+  }) {
+    if (!hostEventFacts) return;
+    final call = _callForReport(callId);
+    if (call == null) return;
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    final failure = granted ? null : _platformError(error);
+    _submitAttributed(call, (handle) {
+      return TelnyxV2Fact.mediaPermission(
+        handle,
+        kind: 'microphone',
+        granted: granted,
+        afterRecovery: afterRecovery,
+        errorName: failure?.$1,
+        errorMessage: failure?.$2,
+        errorCode: granted ? null : errorCode?.toString(),
+        extra: constraints == null || constraints.isEmpty
+            ? null
+            : {'constraints': constraints},
+        timestamp: timestamp,
+      );
+    });
+  }
+
+  /// The platform error's (name, message), like JS `toErrorInfo` reading a
+  /// DOMException: a [PlatformException]'s code is its name.
+  static (String, String) _platformError(Object? error) => switch (error) {
+        PlatformException(:final code, :final message) => (
+            code.isEmpty ? 'PlatformException' : code,
+            message ?? '',
+          ),
+        null => ('Error', ''),
+        _ => (error.runtimeType.toString(), error.toString()),
+      };
 
   /// Resolves the call a report observation belongs to: the named call when
   /// one is given (live or not — stale attributions are rejected locally),

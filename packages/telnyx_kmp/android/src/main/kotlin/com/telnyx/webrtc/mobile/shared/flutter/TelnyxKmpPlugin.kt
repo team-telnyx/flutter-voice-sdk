@@ -147,6 +147,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 initial = value["initial"] as? Boolean ?: false, effectiveType = value.textOrNull("effective_type"),
                 downlinkMbps = value.doubleOrNull("downlink_mbps"), trigger = value.textOrNull("trigger"),
                 connectionType = value.textOrNull("connection_type"), timestamp = timestamp)
+            "mediaPermission" -> mediaPermission(value, timestamp)
             "pushNotification" -> nativePush("push_notification", PushNotificationPayload.serializer(), PushNotificationPayload(
                 value.string("stage"), value.string("observationSource"), value.pushContext(), value.stringOrNull("outcome"),
                 value.stringOrNull("reason"), value.numberOrNull("durationMs"), value.stringOrNull("appState"),
@@ -176,6 +177,34 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             else -> error("Unsupported semantic fact")
         }
     }
+
+    /** JS `media_permission` for one call's getUserMedia answer (contract host event; no 0.2.10 factory helper). */
+    private fun mediaPermission(value: Map<*, *>, timestamp: String?): V2BridgeFact {
+        val kind = when (value.string("kind")) {
+            "microphone" -> MediaPermissionKind.MICROPHONE
+            "camera" -> MediaPermissionKind.CAMERA
+            else -> error("Unsupported media_permission kind")
+        }
+        val granted = value["granted"] as? Boolean ?: error("Missing granted")
+        val failure = (value["error"] as? Map<*, *>)?.takeIf { !granted }?.let {
+            ErrorInfo(name = it.string("name"), message = it["message"] as? String ?: "", code = it.textOrNull("code"))
+        }
+        val extra = value.extra()
+        val bytes = utf8Bytes(failure?.name, failure?.message, failure?.code, extra?.toString())
+        return hostEvent(EventPayload.MediaPermission(MediaPermissionPayload(kind, granted,
+            value["after_recovery"] as? Boolean ?: false, failure, extra)), value.string("call_handle"), timestamp, bytes)
+    }
+
+    /**
+     * KMP 0.2.10 builds contract host events only inside its own factories; the
+     * events it has no factory for (media_permission, socket_failed) are built
+     * here with the same internal fact type the factories return.
+     */
+    private fun utf8Bytes(vararg parts: String?): Int = parts.sumOf { it?.encodeToByteArray()?.size ?: 0 }
+
+    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+    private fun hostEvent(payload: EventPayload, handle: String?, timestamp: String?, encodedBytes: Int): V2BridgeFact =
+        V2BridgeFact.HostEvent(payload, handle, timestamp, encodedBytes)
 
     private val nativePushJson = Json { explicitNulls = false; encodeDefaults = false }
     /** Encodes a contract-typed payload and hands it to the shared KMP decoder/validator. */

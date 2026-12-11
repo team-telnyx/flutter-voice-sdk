@@ -383,6 +383,7 @@ final class TelnyxV2Fact {
     }
     return bounded.isEmpty ? null : bounded;
   }
+
   factory TelnyxV2Fact.sdkCreated(double durationMs, {String? timestamp}) =>
       TelnyxV2Fact._({
         'type': 'sdkCreated',
@@ -485,7 +486,8 @@ final class TelnyxV2Fact {
       throw ArgumentError('call_ended.sip_code is out of range');
     }
     if (durationMs.isNaN || durationMs.isInfinite || durationMs < 0) {
-      throw ArgumentError('call_ended.duration_ms must be a nonnegative number');
+      throw ArgumentError(
+          'call_ended.duration_ms must be a nonnegative number');
     }
     return TelnyxV2Fact._({
       'type': 'callEndedWithCause',
@@ -568,7 +570,12 @@ final class TelnyxV2Fact {
     if (side != 'local' && side != 'remote') {
       throw ArgumentError('ice_candidate.side must be local or remote');
     }
-    for (final field in {'relay_protocol': relayProtocol, 'url': url, 'sdp_mid': sdpMid, 'ice_gathering_state': iceGatheringState}.entries) {
+    for (final field in {
+      'relay_protocol': relayProtocol,
+      'url': url,
+      'sdp_mid': sdpMid,
+      'ice_gathering_state': iceGatheringState
+    }.entries) {
       final value = field.value;
       if (value == null) continue;
       if (value.isEmpty || utf8.encode(value).length > 4096) {
@@ -576,7 +583,8 @@ final class TelnyxV2Fact {
       }
     }
     if (sinceGatheringStartedMs != null && !sinceGatheringStartedMs.isFinite) {
-      throw ArgumentError('ice_candidate.since_gathering_started_ms must be finite');
+      throw ArgumentError(
+          'ice_candidate.since_gathering_started_ms must be finite');
     }
     return TelnyxV2Fact._({
       'type': 'iceCandidate',
@@ -586,9 +594,11 @@ final class TelnyxV2Fact {
       if (relayProtocol != null) 'relay_protocol': relayProtocol,
       if (url != null) 'url': url,
       if (signaled != null) 'signaled': signaled,
-      if (sinceGatheringStartedMs != null) 'since_gathering_started_ms': sinceGatheringStartedMs,
+      if (sinceGatheringStartedMs != null)
+        'since_gathering_started_ms': sinceGatheringStartedMs,
       if (sdpMid != null) 'sdp_mid': sdpMid,
-      if (sdpMLineIndex != null && sdpMLineIndex >= 0) 'sdp_m_line_index': sdpMLineIndex,
+      if (sdpMLineIndex != null && sdpMLineIndex >= 0)
+        'sdp_m_line_index': sdpMLineIndex,
       if (iceGatheringState != null) 'ice_gathering_state': iceGatheringState,
       'timestamp': timestamp ?? _time(),
     });
@@ -690,7 +700,8 @@ final class TelnyxV2Fact {
     if (effectiveType != null &&
         effectiveType.isNotEmpty &&
         !const {'slow-2g', '2g', '3g', '4g', '5g'}.contains(effectiveType)) {
-      throw ArgumentError('network_changed.effective_type is not a known value');
+      throw ArgumentError(
+          'network_changed.effective_type is not a known value');
     }
     if (downlinkMbps != null && !downlinkMbps.isFinite) {
       throw ArgumentError('network_changed.downlink_mbps must be finite');
@@ -700,13 +711,62 @@ final class TelnyxV2Fact {
       'network_type': networkType,
       'online': online,
       'initial': initial,
-      if (effectiveType != null && effectiveType.isNotEmpty) 'effective_type': effectiveType,
+      if (effectiveType != null && effectiveType.isNotEmpty)
+        'effective_type': effectiveType,
       if (downlinkMbps != null) 'downlink_mbps': downlinkMbps,
       if (trigger != null && trigger.isNotEmpty) 'trigger': trigger,
-      if (connectionType != null && connectionType.isNotEmpty) 'connection_type': connectionType,
+      if (connectionType != null && connectionType.isNotEmpty)
+        'connection_type': connectionType,
       'timestamp': timestamp ?? _time(),
     });
   }
+
+  /// One `media_permission` answer for a call's own getUserMedia, like JS
+  /// `SessionTelemetry.mediaPermission`: [kind] is `microphone` or `camera`,
+  /// [afterRecovery] marks the SDK's retry after a denial, and a denial
+  /// carries the platform error ([errorName], [errorMessage]) plus the SDK
+  /// code ([errorCode], e.g. 42001). Android bridge only (a contract host
+  /// event; KMP 0.2.10 has no factory helper for it).
+  factory TelnyxV2Fact.mediaPermission(
+    String callHandle, {
+    required String kind,
+    required bool granted,
+    bool afterRecovery = false,
+    String? errorName,
+    String? errorMessage,
+    String? errorCode,
+    Map<String, Object?>? extra,
+    String? timestamp,
+  }) {
+    if (kind != 'microphone' && kind != 'camera') {
+      throw ArgumentError('media_permission.kind must be microphone or camera');
+    }
+    if (errorCode != null &&
+        (errorCode.isEmpty || utf8.encode(errorCode).length > 64)) {
+      throw ArgumentError('media_permission.error.code is empty or oversized');
+    }
+    final hasError = !granted && errorName != null && errorName.isNotEmpty;
+    final extraValue = _extra('media_permission', extra);
+    return TelnyxV2Fact._({
+      'type': 'mediaPermission',
+      'call_handle': callHandle,
+      'kind': kind,
+      'granted': granted,
+      'after_recovery': afterRecovery,
+      if (hasError)
+        'error': {
+          'name': _bounded(errorName, 256),
+          'message': _bounded(errorMessage ?? '', 4096),
+          if (errorCode != null) 'code': errorCode,
+        },
+      if (extraValue != null) 'extra': extraValue,
+      'timestamp': timestamp ?? _time(),
+    });
+  }
+
+  /// Truncates [value] to at most [max] UTF-16 units (ASCII-safe bound).
+  static String _bounded(String value, int max) =>
+      value.length <= max ? value : value.substring(0, max);
 
   static String _domain(String label, String? value, {int max = 256}) {
     if (value == null || value.isEmpty) {
