@@ -576,6 +576,28 @@ final class V2LogRateCap {
 /// carry one changed group, never an empty `changed` list without data. The
 /// caller gathers the observed values (absent in stays absent); this is a pure
 /// state machine so the change detection stays testable.
+/// Structural equality for snapshot values: the observed maps and lists are
+/// rebuilt on every stats sample, so identity would report a change each tick.
+bool _v2SameValue(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key)) return false;
+      if (!_v2SameValue(entry.value, b[entry.key])) return false;
+    }
+    return true;
+  }
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_v2SameValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
 final class CallReportV2MediaTracker {
   bool _sent = false;
   final Map<String, Object?> _previous = {};
@@ -590,9 +612,13 @@ final class CallReportV2MediaTracker {
       final sending = state['sending'];
       if (sending is! bool) return const [];
       _sent = true;
-      _previous
-        ..clear()
-        ..addAll(state);
+      // Only the audio area rides `initial`; the other groups observed in
+      // the same sample are reported as their own first observations (like
+      // native), so they must not be absorbed as already reported.
+      _previous.clear();
+      for (final key in [..._audioKeys, ..._audioExtraKeys]) {
+        if (state.containsKey(key)) _previous[key] = state[key];
+      }
       final record = <String, Object?>{
         'changed': <String>['initial'],
         'sending': sending,
@@ -612,12 +638,19 @@ final class CallReportV2MediaTracker {
               value;
         }
       }
-      return [record];
+      return [record, ..._groupRecords(state, audio: false)];
     }
+    return _groupRecords(state, audio: true);
+  }
+
+  List<Map<String, Object?>> _groupRecords(
+    Map<String, Object?> state, {
+    required bool audio,
+  }) {
     _trackPair(state);
     final records = <Map<String, Object?>>[];
-    final audio = _audio(state);
-    if (audio != null) records.add(audio);
+    final audioRecord = audio ? _audio(state) : null;
+    if (audioRecord != null) records.add(audioRecord);
     final codec = _codec(state);
     if (codec != null) records.add(codec);
     final pair = _pair(state);
@@ -642,7 +675,7 @@ final class CallReportV2MediaTracker {
     for (final key in keys) {
       final value = state[key];
       if (value == null) continue;
-      if (_previous[key] != value) return true;
+      if (!_v2SameValue(_previous[key], value)) return true;
     }
     return false;
   }
@@ -744,12 +777,16 @@ final class CallReportV2MediaTracker {
       if (key == 'local_candidate' &&
           _previous.containsKey('local_candidate')) {
         final previous = _previous['local_candidate'];
-        if (previous != value) record['previous_local_candidate'] = previous;
+        if (!_v2SameValue(previous, value)) {
+          record['previous_local_candidate'] = previous;
+        }
       }
       if (key == 'remote_candidate' &&
           _previous.containsKey('remote_candidate')) {
         final previous = _previous['remote_candidate'];
-        if (previous != value) record['previous_remote_candidate'] = previous;
+        if (!_v2SameValue(previous, value)) {
+          record['previous_remote_candidate'] = previous;
+        }
       }
       if (key == 'pair_state' || key == 'pair_nominated') {
         (record.putIfAbsent('extra', () => <String, Object?>{}) as Map)[key] =
