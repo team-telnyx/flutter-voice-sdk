@@ -53,6 +53,67 @@ void main() {
           'sendrecv');
     });
 
+    test('rebuilt but equal objects are not a change', () {
+      // Every stats sample rebuilds its maps and lists; only a real value
+      // change reopens a group.
+      Map<String, Object?> observed(double sampleRate) => {
+            'sending': true,
+            'input_settings': {'sample_rate': sampleRate},
+            'remote_track': {'enabled': true, 'ready_state': 'live'},
+            'codec_in': {'mime_type': 'audio/opus', 'clock_rate': 48000.0},
+            'local_candidate': {'type': 'host', 'protocol': 'udp'},
+            'remote_candidate': {'type': 'srflx', 'protocol': 'udp'},
+            'send_parameters': {
+              'codecs': [
+                {'mime_type': 'audio/opus', 'payload_type': 111.0},
+              ],
+            },
+          };
+      final tracker = CallReportV2MediaTracker();
+      // `initial` carries the audio area; the codec and pair groups observed
+      // in the same sample are their own first records, not swallowed.
+      final first = tracker.next(observed(48000));
+      expect([
+        for (final r in first) r['changed']
+      ], [
+        ['initial'],
+        ['codec'],
+        ['candidate_pair'],
+      ]);
+      expect(first.first.containsKey('codec_in'), isFalse);
+      expect(tracker.next(observed(48000)), isEmpty);
+      expect(tracker.next(observed(48000)), isEmpty);
+      final changed = tracker.next(observed(16000));
+      expect(changed, hasLength(1));
+      expect(changed.single['changed'], ['sending']);
+    });
+
+    test('an oversized codec record keeps its other extras', () {
+      final big = List.generate(
+        400,
+        (i) => {'uri': 'urn:ietf:params:rtp-hdrext:$i', 'id': i.toDouble()},
+      );
+      final payload = <String, Object?>{
+        'changed': ['codec'],
+        'codec_out': {'mime_type': 'audio/opus'},
+        'extra': {
+          'mid': '0',
+          'ssrc_out': 1234.0,
+          'send_parameters': {'header_extensions': big},
+        },
+      };
+      expect(v2MediaSnapshotSize(payload), greaterThan(16 * 1024));
+      final bounded = v2BoundedMediaSnapshot(payload)!;
+      expect(v2MediaSnapshotSize(bounded), lessThanOrEqualTo(16 * 1024));
+      expect(bounded['extra'], {'mid': '0', 'ssrc_out': 1234.0});
+      expect(bounded['codec_out'], {'mime_type': 'audio/opus'});
+      final small = <String, Object?>{
+        'changed': ['codec'],
+        'extra': {'mid': '0'},
+      };
+      expect(identical(v2BoundedMediaSnapshot(small), small), isTrue);
+    });
+
     test('each changed group goes in its own snapshot', () {
       final tracker = CallReportV2MediaTracker();
       tracker.next(const {'sending': true});

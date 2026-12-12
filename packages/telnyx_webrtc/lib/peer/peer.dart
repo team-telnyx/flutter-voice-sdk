@@ -2415,21 +2415,8 @@ class Peer {
     return null;
   }
 
-  /// Drops the oversized RTP parameter extras rather than failing the
-  /// submission; a record that is too large even without them is skipped.
-  Map<String, Object?>? _v2BoundedSnapshot(Map<String, Object?> payload) {
-    if (_v2SnapshotSize(payload) <= 16 * 1024) return payload;
-    final extra = payload['extra'];
-    if (extra is! Map) return null;
-    final reduced = Map.of(extra)
-      ..remove('send_parameters')
-      ..remove('receive_parameters');
-    if (reduced.isEmpty) payload = {...payload}..remove('extra');
-    return _v2SnapshotSize(payload) <= 16 * 1024 ? payload : null;
-  }
-
-  int _v2SnapshotSize(Map<String, Object?> payload) =>
-      utf8.encode(jsonEncode(payload)).length;
+  Map<String, Object?>? _v2BoundedSnapshot(Map<String, Object?> payload) =>
+      v2BoundedMediaSnapshot(payload);
 
   double? get _v2SinceGatheringStartedMs {
     final startedAt = _v2IceGatheringStartedAt;
@@ -3487,3 +3474,24 @@ class Peer {
     }
   }
 }
+
+/// Drops the oversized RTP parameter extras rather than failing the
+/// submission; a record that is too large even without them is skipped
+/// (the KMP bridge rejects call_media_changed payloads over 16 KiB).
+@visibleForTesting
+Map<String, Object?>? v2BoundedMediaSnapshot(Map<String, Object?> payload) {
+  if (v2MediaSnapshotSize(payload) <= 16 * 1024) return payload;
+  final extra = payload['extra'];
+  if (extra is! Map) return null;
+  final reduced = Map.of(extra)
+    ..remove('send_parameters')
+    ..remove('receive_parameters');
+  final bounded = reduced.isEmpty
+      ? ({...payload}..remove('extra'))
+      : {...payload, 'extra': reduced};
+  return v2MediaSnapshotSize(bounded) <= 16 * 1024 ? bounded : null;
+}
+
+/// The UTF-8 JSON size of one media snapshot payload.
+int v2MediaSnapshotSize(Map<String, Object?> payload) =>
+    utf8.encode(jsonEncode(payload)).length;
