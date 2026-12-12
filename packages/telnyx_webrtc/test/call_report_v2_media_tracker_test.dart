@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -143,6 +145,35 @@ void main() {
       ]) {
         expect(peerIceWarning(state), isNull);
       }
+    });
+
+    test('a pair-state flip on the same pair is no pair record', () {
+      Map<String, Object?> observed(String pairState, {String remote = 'r1'}) =>
+          {
+            'sending': true,
+            'pair_id': 'pair-$remote',
+            'local_candidate': {'type': 'host', 'foundation': 'l1'},
+            'remote_candidate': {'type': 'srflx', 'foundation': remote},
+            'pair_state': pairState,
+            'pair_nominated': true,
+          };
+      final tracker = CallReportV2MediaTracker();
+      final first = tracker.next(observed('succeeded'));
+      expect(first.last['changed'], ['candidate_pair']);
+      expect(tracker.next(observed('in-progress')), isEmpty);
+      expect(tracker.next(observed('succeeded')), isEmpty);
+      final moved = tracker.next(observed('in-progress', remote: 'r2'));
+      expect(moved, hasLength(1));
+      expect(moved.single['changed'], ['candidate_pair']);
+      expect(moved.single['extra'], {
+        'pair_state': 'in-progress',
+        'pair_nominated': true,
+      });
+      expect(moved.single['pair_changes'], 2.0);
+      expect(
+        (moved.single['previous_remote_candidate'] as Map)['foundation'],
+        'r1',
+      );
     });
 
     test('each changed group goes in its own snapshot', () {
@@ -328,16 +359,18 @@ void main() {
   group('peer configuration and rtp parameter derivations', () {
     test('v2PeerConfigurationFor reports only the configuration the SDK set',
         () {
-      final config = v2PeerConfigurationFor(const {
+      // The real peer configuration carries TxIceServer.toWebRTCMap() maps.
+      final config = v2PeerConfigurationFor({
         'iceServers': [
-          TxIceServer(
+          const TxIceServer(
             urls: ['stun:stun.telnyx.com:3478'],
-          ),
-          TxIceServer(
+          ).toWebRTCMap(),
+          const TxIceServer(
             urls: ['turn:turn.telnyx.com:3478?transport=udp'],
             username: 'u',
             credential: 'secret',
-          ),
+          ).toWebRTCMap(),
+          {'urls': 'stun:single.example:3478'},
         ],
         'sdpSemantics': 'unified-plan',
         'bundlePolicy': 'balanced',
@@ -348,10 +381,26 @@ void main() {
         'url': 'stun:stun.telnyx.com:3478',
         'has_credential': false,
       });
-      expect((config['ice_servers'] as List).last, {
+      expect((config['ice_servers'] as List)[1], {
         'url': 'turn:turn.telnyx.com:3478?transport=udp',
         'has_credential': true,
       });
+      expect((config['ice_servers'] as List).last, {
+        'url': 'stun:single.example:3478',
+        'has_credential': false,
+      });
+      expect(jsonEncode(config), isNot(contains('secret')));
+      // Typed servers are accepted too.
+      expect(
+        v2PeerConfigurationFor(const {
+          'iceServers': [
+            TxIceServer(urls: ['stun:typed.example:3478']),
+          ],
+        })!['ice_servers'],
+        [
+          {'url': 'stun:typed.example:3478', 'has_credential': false},
+        ],
+      );
       expect(config['sdp_semantics'], 'unified-plan');
       expect(config['bundle_policy'], 'balanced');
       expect(config['rtcp_mux_policy'], 'require');

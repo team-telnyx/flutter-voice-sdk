@@ -92,13 +92,26 @@ Map<String, Object?>? v2PeerConfigurationFor(Map<String, dynamic> config) {
   final raw = config['iceServers'];
   if (raw is List) {
     for (final server in raw) {
-      if (server is! TxIceServer) continue;
-      for (final url in server.urls) {
-        if (url.isEmpty) continue;
+      // The peer connection is built from TxIceServer.toWebRTCMap() maps
+      // (`urls` a string or a list); typed servers are accepted too.
+      final List<Object?> urls;
+      final bool hasCredential;
+      if (server is TxIceServer) {
+        urls = server.urls;
+        hasCredential = server.username != null || server.credential != null;
+      } else if (server is Map) {
+        final rawUrls = server['urls'] ?? server['url'];
+        urls = rawUrls is List ? rawUrls : [rawUrls];
+        hasCredential =
+            server['username'] != null || server['credential'] != null;
+      } else {
+        continue;
+      }
+      for (final url in urls) {
+        if (url is! String || url.isEmpty) continue;
         servers.add({
           'url': url,
-          'has_credential':
-              server.username != null || server.credential != null,
+          'has_credential': hasCredential,
         });
         if (servers.length >= 32) break;
       }
@@ -361,13 +374,14 @@ class Peer {
   ///
   /// The peer-connection policies are always spelled out: the values match
   /// the libwebrtc defaults flutter_webrtc applies (balanced bundle,
-  /// required RTCP mux, empty candidate pool), so the configuration the SDK
+  /// required RTCP mux, empty candidate pool, all transports), so the configuration the SDK
   /// reports is the configuration the PC really runs with.
   Map<String, dynamic> _buildIceConfiguration() {
     final config = Map<String, dynamic>.from(_iceServers)
       ..['bundlePolicy'] = 'balanced'
       ..['rtcpMuxPolicy'] = 'require'
-      ..['iceCandidatePoolSize'] = 0;
+      ..['iceCandidatePoolSize'] = 0
+      ..['iceTransportPolicy'] = 'all';
 
     if (_forceRelayCandidate) {
       // When forceRelayCandidate is enabled, only use TURN relay candidates
@@ -2285,8 +2299,13 @@ class Peer {
     String? requestedName;
     String? mid;
     try {
-      final transceivers =
-          _v2Transceivers ??= await connection?.getTransceivers();
+      // flutter_webrtc snapshots `mid` when the list is fetched, so the list
+      // is re-read until negotiation assigned one.
+      var transceivers = _v2Transceivers;
+      if (transceivers == null ||
+          !transceivers.any((transceiver) => transceiver.mid.isNotEmpty)) {
+        transceivers = _v2Transceivers = await connection?.getTransceivers();
+      }
       if (transceivers != null) {
         for (final transceiver in transceivers) {
           final transceiverMid = transceiver.mid;

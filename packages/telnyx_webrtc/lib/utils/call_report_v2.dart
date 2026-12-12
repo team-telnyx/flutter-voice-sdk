@@ -767,7 +767,12 @@ final class CallReportV2MediaTracker {
     if (state['local_candidate'] == null || state['remote_candidate'] == null) {
       return null;
     }
-    if (!_changed(state, _pairKeys)) return null;
+    // Like native, a record follows a pair MOVE only: pair_state/nominated
+    // ride along (the selected pair's state flips between `succeeded` and
+    // `in-progress` on consent checks and is no change of its own).
+    if (!_changed(state, const ['local_candidate', 'remote_candidate'])) {
+      return null;
+    }
     final record = <String, Object?>{
       'changed': <String>['candidate_pair'],
     };
