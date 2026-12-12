@@ -49,8 +49,16 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private suspend fun process(request: Request) {
         if (!requests.containsKey(request.id)) { admitted.decrementAndGet(); return }
         try {
-            val output = execute(request.call)
-            withContext(Dispatchers.Main) { requests.remove(request.id)?.success(output) }
+            // Only codec-encodable values cross the channel: a Kotlin `Unit` (or any other value the
+            // StandardMessageCodec rejects) would make success() throw after the request was removed,
+            // leaving the Dart call pending forever and blocking the ordered V2 queue behind it.
+            val output = execute(request.call).takeUnless { it is Unit }
+            withContext(Dispatchers.Main) {
+                val result = requests.remove(request.id) ?: return@withContext
+                try { result.success(output) } catch (_: Exception) {
+                    result.error("call_report_v2", "Native V2 result not encodable", null)
+                }
+            }
         } catch (_: Exception) {
             withContext(Dispatchers.Main) { requests.remove(request.id)?.error("call_report_v2", "Native V2 observation rejected", null) }
         } finally { admitted.decrementAndGet() }
@@ -132,7 +140,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "capturedFrames" -> client.capturedFrames()
             "downlink" -> downlinkKbps()
             "permissions" -> permissions()
-            "nextLogin" -> client.nextLogin(args["resumeSessionId"] as? String, args.string("rpcId"))
+            "nextLogin" -> { client.nextLogin(args["resumeSessionId"] as? String, args.string("rpcId")); null }
             "suspend" -> { telemetrySuspended.set(true); client.suspendTelemetry(); null }
             "resume" -> { telemetrySuspended.set(false); client.resumeTelemetry(); null }
             else -> error("Unsupported V2 method")
