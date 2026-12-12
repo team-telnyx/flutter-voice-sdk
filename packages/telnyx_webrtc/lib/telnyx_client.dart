@@ -2172,7 +2172,30 @@ class TelnyxClient {
     _invalidateGatewayResponseTimer();
     _closed = false;
     _checkReconnection();
+    _reportInitialNetwork();
     return true;
+  }
+
+  /// The connectivity stream only reports changes, so the first connect asks
+  /// for the current network once and reports it (`initial`) ahead of the
+  /// socket facts; the stream's first matching report is then deduplicated.
+  void _reportInitialNetwork() {
+    if (_previousNetworkFact != null) return;
+    callReportV2Owner.initialNetwork(() async {
+      if (_previousNetworkFact != null) return null;
+      final List<ConnectivityResult> results;
+      try {
+        results = await _connectivityCheck().timeout(
+          const Duration(milliseconds: 1500),
+        );
+      } catch (_) {
+        return null;
+      }
+      if (_previousNetworkFact != null) return null;
+      final fact = _networkFactFor(results);
+      _previousNetworkFact = fact;
+      return fact;
+    });
   }
 
   void _checkReconnection() {

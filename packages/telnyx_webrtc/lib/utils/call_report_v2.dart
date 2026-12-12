@@ -1887,6 +1887,38 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     ));
   }
 
+  /// The first connect's initial `network_changed` (JS/native report the
+  /// network before the first socket): [probe] runs inside the ordered queue,
+  /// so the fact precedes any socket fact enqueued after this call and the
+  /// shared core derives socket_connect_started/call_started `online` from it.
+  /// [probe] returns null when the network was already reported.
+  void initialNetwork(Future<(String, bool)?> Function() probe) {
+    _enqueue((client) async {
+      final observed = await probe();
+      if (observed == null) return;
+      final (networkType, online) = observed;
+      double? downlinkMbps;
+      if (online) {
+        try {
+          downlinkMbps = await client.downlink();
+        } catch (_) {
+          // The estimate stays absent when the platform has no source.
+        }
+      }
+      if (downlinkMbps != null && !downlinkMbps.isFinite) downlinkMbps = null;
+      await client.submit([
+        TelnyxV2Fact.networkChanged(
+          networkType: networkType,
+          online: online,
+          initial: true,
+          trigger: 'initial',
+          downlinkMbps: downlinkMbps,
+          timestamp: DateTime.now().toUtc().toIso8601String(),
+        ),
+      ]);
+    });
+  }
+
   /// The platform's downstream estimate travels only when the platform really
   /// reported one (Android: NetworkCapabilities.linkDownstreamBandwidthKbps).
   Future<void> _networkChanged({
