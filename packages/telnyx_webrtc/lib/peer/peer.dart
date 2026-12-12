@@ -1540,6 +1540,11 @@ class Peer {
           state.name.replaceFirst("RTCIceConnectionState", "").toLowerCase());
       GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
           .i('Peer :: ICE Connection State change :: $state');
+      final iceWarning = peerIceWarning(state);
+      if (iceWarning != null) {
+        GlobalLogger(onReport: _txClient.callReportV2Owner.consoleLog)
+            .w(iceWarning);
+      }
       // Benchmark all ICE connection state transitions
       CallTimingBenchmark.mark('ice_state_${state.name}');
 
@@ -3474,6 +3479,17 @@ class Peer {
     }
   }
 }
+
+/// The warn-level line for an ICE connection state that interrupts media
+/// (like native's "ICE connection disconnected" warning); null otherwise.
+@visibleForTesting
+String? peerIceWarning(RTCIceConnectionState state) => switch (state) {
+      RTCIceConnectionState.RTCIceConnectionStateDisconnected =>
+        'Peer :: ICE connection disconnected - media interrupted',
+      RTCIceConnectionState.RTCIceConnectionStateFailed =>
+        'Peer :: ICE connection failed',
+      _ => null,
+    };
 
 /// Drops the oversized RTP parameter extras rather than failing the
 /// submission; a record that is too large even without them is skipped

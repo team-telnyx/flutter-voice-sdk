@@ -123,6 +123,28 @@ void main() {
       );
     });
 
+    test('media-interrupting ICE states log at warn level', () {
+      // KMP files warn-level lines under the `warning` category, like the
+      // native ICE disconnected warning.
+      expect(
+        peerIceWarning(RTCIceConnectionState.RTCIceConnectionStateDisconnected),
+        contains('ICE connection disconnected'),
+      );
+      expect(
+        peerIceWarning(RTCIceConnectionState.RTCIceConnectionStateFailed),
+        contains('ICE connection failed'),
+      );
+      for (final state in [
+        RTCIceConnectionState.RTCIceConnectionStateNew,
+        RTCIceConnectionState.RTCIceConnectionStateChecking,
+        RTCIceConnectionState.RTCIceConnectionStateConnected,
+        RTCIceConnectionState.RTCIceConnectionStateCompleted,
+        RTCIceConnectionState.RTCIceConnectionStateClosed,
+      ]) {
+        expect(peerIceWarning(state), isNull);
+      }
+    });
+
     test('each changed group goes in its own snapshot', () {
       final tracker = CallReportV2MediaTracker();
       tracker.next(const {'sending': true});
