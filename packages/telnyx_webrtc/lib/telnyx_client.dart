@@ -5791,6 +5791,7 @@ class TelnyxClient {
                       _invalidateGatewayResponseTimer();
                       _resetGatewayCounters();
                       gatewayState = GatewayState.reged;
+                      callReportV2Owner.clientReady();
 
                       // Complete registration latency tracking
                       latencyTracker.completeRegistrationTracking();
@@ -6094,7 +6095,10 @@ class TelnyxClient {
                 }
               case SocketMethod.clientReady:
                 {
-                  callReportV2Owner.clientReady();
+                  // The V2 client_ready fact is reported on the REGED gateway
+                  // answer (like JS/native), after that frame was mirrored, so
+                  // the shared core reports its params (call_report_id,
+                  // gateway_state, server_result).
                   if (gatewayState != GatewayState.reged) {
                     GlobalLogger(
                       onReport: callReportV2Owner.consoleLog,
