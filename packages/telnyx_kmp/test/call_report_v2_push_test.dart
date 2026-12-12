@@ -12,14 +12,14 @@ void main() {
     calls.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
-          calls.add(call);
-          return switch (call.method) {
-            'configure' => 'native-session',
-            'beginCall' => 'opaque-call-lease',
-            'capturedFrames' => <String>[],
-            _ => null,
-          };
-        });
+      calls.add(call);
+      return switch (call.method) {
+        'configure' => 'native-session',
+        'beginCall' => 'opaque-call-lease',
+        'capturedFrames' => <String>[],
+        _ => null,
+      };
+    });
   });
   tearDown(
     () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -36,13 +36,13 @@ void main() {
   }
 
   Future<TelnyxV2Client> owner() => TelnyxV2Client.configure(
-    nativeClientKey: 'push-owned-client',
-    sdkInstanceId: 'instance',
-    sdkVersion: 'test',
-    osVersion: 'synthetic',
-    captureOnly: true,
-    channel: channel,
-  );
+        nativeClientKey: 'push-owned-client',
+        sdkInstanceId: 'instance',
+        sdkVersion: 'test',
+        osVersion: 'synthetic',
+        captureOnly: true,
+        channel: channel,
+      );
 
   test(
     'push_notification payload mapping follows the pinned bridge layout',
