@@ -2776,8 +2776,8 @@ class Peer {
       'mid': transceiverFacts.mid,
       'ssrc_out': _encodingSsrc(sendParameters),
       'ssrc_in': _encodingSsrc(receiveParameters),
-      'send_parameters': sendParameters,
-      'receive_parameters': receiveParameters,
+      'send_parameters': v2RtpParametersFor(sendParameters),
+      'receive_parameters': v2RtpParametersFor(receiveParameters),
       'local_candidate': localCandidate,
       'remote_candidate': remoteCandidate,
       'pair_id': pair?.id,
@@ -3480,7 +3480,15 @@ class Peer {
 /// (the KMP bridge rejects call_media_changed payloads over 16 KiB).
 @visibleForTesting
 Map<String, Object?>? v2BoundedMediaSnapshot(Map<String, Object?> payload) {
-  if (v2MediaSnapshotSize(payload) <= 16 * 1024) return payload;
+  final int size;
+  try {
+    size = v2MediaSnapshotSize(payload);
+  } on JsonUnsupportedObjectError {
+    // A value that is not JSON-shaped never reaches the bridge, and it must
+    // not cost the other groups of the same sample.
+    return null;
+  }
+  if (size <= 16 * 1024) return payload;
   final extra = payload['extra'];
   if (extra is! Map) return null;
   final reduced = Map.of(extra)

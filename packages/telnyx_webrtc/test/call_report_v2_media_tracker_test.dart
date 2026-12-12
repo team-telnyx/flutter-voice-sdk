@@ -112,6 +112,15 @@ void main() {
         'extra': {'mid': '0'},
       };
       expect(identical(v2BoundedMediaSnapshot(small), small), isTrue);
+      // A platform object that is not JSON-shaped is skipped, never thrown
+      // (it would cost every other group of the stats sample).
+      expect(
+        v2BoundedMediaSnapshot({
+          'changed': ['codec'],
+          'extra': {'send_parameters': RTCRtpParameters()},
+        }),
+        isNull,
+      );
     });
 
     test('each changed group goes in its own snapshot', () {
