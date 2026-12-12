@@ -139,5 +139,23 @@ void main() {
     );
     expect(reged, isNot(-1));
     expect(reged, lessThan(ready.single));
+
+    // A recovery reconnect keeps the REGED registration and polls no
+    // gateway: its clientReady notification is the ready point.
+    socket.receive({
+      'jsonrpc': '2.0',
+      'id': 'ready-2',
+      'method': 'telnyx_rtc.clientReady',
+      'params': {
+        'reattached_sessions': <Object>['call-1'],
+      },
+    });
+    await pumpEventQueue();
+    await client.callReportV2Owner.capturedFrames();
+    expect(
+      socket.sent.where((m) => m['method'] == 'telnyx_rtc.gatewayState'),
+      hasLength(1),
+    );
+    expect(facts().where((f) => f['type'] == 'clientReady'), hasLength(2));
   });
 }

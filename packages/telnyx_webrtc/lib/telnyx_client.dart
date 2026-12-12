@@ -6155,6 +6155,10 @@ class TelnyxClient {
                       );
                     }
                   } else {
+                    // Already REGED (a recovery reconnect keeps the gateway
+                    // registration and polls no gateway): this notification
+                    // is the session's ready point, so V2 reports it here.
+                    callReportV2Owner.clientReady();
                     final message = TelnyxMessage(
                       socketMethod: SocketMethod.clientReady,
                       message: clientReadyMessage,
