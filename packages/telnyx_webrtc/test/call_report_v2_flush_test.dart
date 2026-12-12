@@ -180,10 +180,10 @@ final class _FakeClock {
 
 class _Client extends TelnyxClient {
   _Client(CallReportV2Options options)
-    : super(
-        connectivityChanges: () => const Stream.empty(),
-        callReportV2: options,
-      );
+      : super(
+          connectivityChanges: () => const Stream.empty(),
+          callReportV2: options,
+        );
 
   void bindFakeWaitFor(_FakeClock clock) {
     callReportV2Owner.flushWaitFor = clock.waitFor;

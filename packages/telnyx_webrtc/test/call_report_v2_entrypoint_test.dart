@@ -540,7 +540,10 @@ void main() {
     // Marks accumulate on the binding; no per-milestone facts leave until the
     // one call_timings emission.
     expect(facts.where((f) => f['type'] == 'callTiming'), isEmpty);
-    expect(facts.where((f) => f['type'] == 'hostEvent' && f['event'] == 'call_timings'), isEmpty);
+    expect(
+        facts.where(
+            (f) => f['type'] == 'hostEvent' && f['event'] == 'call_timings'),
+        isEmpty);
     client.dispose();
     await client.callReportV2Owner.capturedFrames();
   });

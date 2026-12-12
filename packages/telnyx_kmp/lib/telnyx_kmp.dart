@@ -1315,6 +1315,7 @@ final class TelnyxV2Client {
       return null;
     }
   }
+
   Future<void> submit(List<TelnyxV2Fact> facts) {
     if (facts.length > 100) throw ArgumentError('V2 batch exceeds 100 facts');
     final values = facts.map((fact) => fact._value).toList(growable: false);
