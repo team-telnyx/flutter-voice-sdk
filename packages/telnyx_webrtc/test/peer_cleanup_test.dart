@@ -41,6 +41,57 @@ void main() {
           ]));
     });
 
+    test('debug stats keep the SDK peer handlers', () async {
+      final socket = _FakeSocket();
+      final peerConnection = _FakePeerConnection();
+      final seen = <String>[];
+      peerConnection
+        ..onIceConnectionState = ((state) {
+          seen.add('ice:${state.name}');
+        })
+        ..onIceGatheringState = ((state) {
+          seen.add('gathering:${state.name}');
+        })
+        ..onSignalingState = ((state) {
+          seen.add('signaling:${state.name}');
+        })
+        ..onIceCandidate = ((candidate) {
+          seen.add('candidate');
+        })
+        ..onRenegotiationNeeded = (() {
+          seen.add('renegotiation');
+        });
+      final reporter = WebRTCStatsReporter(
+        socket,
+        peerConnection,
+        'call-id',
+        'peer-id',
+        true,
+        onCallQualityChange: (_) {},
+      );
+      await reporter.startStatsReporting();
+      addTearDown(reporter.stopStatsReporting);
+
+      peerConnection.onIceConnectionState!(
+        RTCIceConnectionState.RTCIceConnectionStateConnected,
+      );
+      peerConnection.onIceGatheringState!(
+        RTCIceGatheringState.RTCIceGatheringStateComplete,
+      );
+      peerConnection
+          .onSignalingState!(RTCSignalingState.RTCSignalingStateStable);
+      peerConnection.onIceCandidate!(RTCIceCandidate('candidate:1', '0', 0));
+      peerConnection.onRenegotiationNeeded!();
+
+      expect(seen, [
+        'ice:RTCIceConnectionStateConnected',
+        'gathering:RTCIceGatheringStateComplete',
+        'signaling:RTCSignalingStateStable',
+        'candidate',
+        'renegotiation',
+      ]);
+    });
+
     test('start and stop are idempotent', () async {
       final socket = _FakeSocket();
       final peerConnection = _FakePeerConnection();
