@@ -11,7 +11,7 @@ Pod::Spec.new do |s|
   s.platform = :ios, '13.0'
   s.swift_version = '5.9'
   s.static_framework = true
-  # Published release binary (TelnyxSharedModule 0.2.12, team-telnyx/telnyx-shared-module).
-  # A local candidate is no longer required; the released 0.2.12 binary contains V2.
-  s.dependency 'TelnyxSharedModule', '0.2.12'
+  # Published release binary (TelnyxSharedModule 0.2.13, team-telnyx/telnyx-shared-module).
+  # A local candidate is no longer required; the released 0.2.13 binary contains V2.
+  s.dependency 'TelnyxSharedModule', '0.2.13'
 end

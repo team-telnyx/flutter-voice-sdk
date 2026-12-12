@@ -11,12 +11,12 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 }
-// Published Telnyx shared module 0.2.12 (JitPack, team-telnyx/telnyx-shared-module). An
+// Published Telnyx shared module 0.2.13 (JitPack, team-telnyx/telnyx-shared-module). An
 // explicit local candidate can still be substituted by the validation host through the
 // `telnyxSharedCandidateRoot` Gradle property; see example/android/settings.gradle.kts.
 repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } }
 dependencies {
-    implementation 'com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.12'
+    implementation 'com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.13'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4'
     implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3'
 }

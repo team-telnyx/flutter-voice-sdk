@@ -30,16 +30,16 @@ sample before peer disposal. Reporting failures never block the native call life
 
 ## Published dependency and optional local candidate
 
-The default Android dependency is the published Telnyx shared module 0.2.12 from JitPack
-(`com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.12`); iOS consumes the
-release podspec of `TelnyxSharedModule` 0.2.12. A local candidate checkout can still be
+The default Android dependency is the published Telnyx shared module 0.2.13 from JitPack
+(`com.github.team-telnyx.telnyx-shared-module:observability-api:0.2.13`); iOS consumes the
+release podspec of `TelnyxSharedModule` 0.2.13. A local candidate checkout can still be
 substituted by the validation host's `telnyxSharedCandidateRoot` Gradle property, which
 swaps the same published coordinate for the exact local KMP source. No candidate binaries
 are committed.
 
 ```sh
 cd example
-# Optional: substitute the published 0.2.12 artifact with a local KMP candidate checkout.
+# Optional: substitute the published 0.2.13 artifact with a local KMP candidate checkout.
 ORG_GRADLE_PROJECT_telnyxSharedCandidateRoot=/absolute/path/to/kmp-candidate \
   flutter test integration_test/v2_bridge_test.dart -d emulator-5554
 flutter test integration_test/v2_bridge_test.dart -d <ios-simulator-id>

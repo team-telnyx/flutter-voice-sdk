@@ -26,7 +26,7 @@ plugins {
 include(":app")
 
 // Opt-in local candidate override: the default dependency is the published JitPack
-// Telnyx shared module 0.2.12 (see android/build.gradle). When the validation host sets
+// Telnyx shared module 0.2.13 (see android/build.gradle). When the validation host sets
 // `telnyxSharedCandidateRoot`, the exact local KMP checkout substitutes it.
 providers.gradleProperty("telnyxSharedCandidateRoot").orNull?.let { candidate ->
     includeBuild(candidate) {
