@@ -1015,6 +1015,9 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       return; // a parked owner reports nothing
     }
     if (client == null || _closed || _captureOnly) return;
+    try {
+      audioInputFormat = await client.audioInputFormat();
+    } catch (_) {/* keep the observation absent */}
     List<Map<String, Object?>>? devices;
     Map<String, Object?>? permissions;
     Map<String, Object?>? rtpCapabilities;
@@ -1159,6 +1162,12 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   /// The last visibility reported (or seeded at attach); null while unknown.
   bool? _appForeground;
   int droppedIngress = 0, rejectedOperations = 0;
+
+  /// The platform audio device module's recording format (`sampleRate`,
+  /// `channelCount`), read once with the sdk_created enrichment; the source
+  /// of `input_settings.sample_rate`/`channel_count` where the track
+  /// settings carry none (Android). Null until read or without a source.
+  Map<String, Object?>? audioInputFormat;
   String _loginType, _environment;
   TelnyxV2Fact? _pendingSdkCreated, _pendingSdkCreationStarted;
   DateTime? _creationStartedAt;

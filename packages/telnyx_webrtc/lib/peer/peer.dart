@@ -2345,17 +2345,22 @@ class Peer {
       final tracks = stream.getAudioTracks();
       if (tracks.isEmpty) return null;
       final settings = tracks.first.getSettings();
-      if (settings.isEmpty) return null;
       double? number(Object? value) =>
           value is num && value.isFinite ? value.toDouble() : null;
       bool? boolValue(Object? value) => value is bool ? value : null;
-      return {
-        'sample_rate': number(settings['sampleRate']),
-        'channel_count': number(settings['channelCount']),
+      // Android track settings carry no rate/channels: the audio device
+      // module's recording format is the same fact (native #903).
+      final format = _txClient.callReportV2Owner.audioInputFormat;
+      final result = {
+        'sample_rate':
+            number(settings['sampleRate']) ?? number(format?['sampleRate']),
+        'channel_count':
+            number(settings['channelCount']) ?? number(format?['channelCount']),
         'echo_cancellation': boolValue(settings['echoCancellation']),
         'auto_gain_control': boolValue(settings['autoGainControl']),
         'noise_suppression': boolValue(settings['noiseSuppression']),
       }..removeWhere((key, value) => value == null);
+      return result.isEmpty ? null : result;
     } catch (_) {
       return null;
     }

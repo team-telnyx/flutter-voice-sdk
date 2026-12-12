@@ -140,6 +140,7 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "capturedFrames" -> client.capturedFrames()
             "downlink" -> downlinkKbps()
             "permissions" -> permissions()
+            "audioInputFormat" -> audioInputFormat()
             "nextLogin" -> { client.nextLogin(args["resumeSessionId"] as? String, args.string("rpcId")); null }
             "suspend" -> { telemetrySuspended.set(true); client.suspendTelemetry(); null }
             "resume" -> { telemetrySuspended.set(false); client.resumeTelemetry(); null }
@@ -356,6 +357,24 @@ class TelnyxKmpPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val inputCount = synchronized(deviceLock) { deviceInventory?.count { it.input }?.toDouble() }
         return V2BridgeFacts.hostEventForCall("input_device_changed",
             deviceJson("call-microphone", "microphone", inputCount, initial), handle, deviceTimestamp())
+    }
+
+    /**
+     * JS input_settings.sample_rate / channel_count for the microphone WebRTC records with (native #903
+     * V2AudioInputFormat). flutter_webrtc (no WebRTC.initialize options from the SDK) builds the default
+     * JavaAudioDeviceModule: mono input (useStereoInput false) at WebRtcAudioManager.getSampleRate, i.e.
+     * 8000 Hz on an old goldfish emulator, else the AudioManager OUTPUT_SAMPLE_RATE property, falling back to
+     * 16000 Hz. That method is package-private, so this applies the same rules. Null when the read throws.
+     */
+    private fun audioInputFormat(): Map<String, Int>? {
+        val context = appContext ?: return null
+        val emulator = android.os.Build.HARDWARE == "goldfish" && android.os.Build.BRAND.startsWith("generic_")
+        val sampleRate = if (emulator) 8000 else runCatching {
+            val manager = context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            manager.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
+                ?.toIntOrNull()?.takeIf { it > 0 } ?: 16000
+        }.getOrNull() ?: return null
+        return mapOf("sampleRate" to sampleRate, "channelCount" to 1)
     }
 
     /**

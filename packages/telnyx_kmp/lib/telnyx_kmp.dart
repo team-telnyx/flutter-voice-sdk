@@ -1304,6 +1304,20 @@ final class TelnyxV2Client {
     }
   }
 
+  /// The recording format of the platform's default WebRTC audio device
+  /// module (`sampleRate` Hz, `channelCount`), the source of JS
+  /// `input_settings.sample_rate`/`channel_count` where the track settings
+  /// carry none; null when the platform has no source.
+  Future<Map<String, Object?>?> audioInputFormat() async {
+    try {
+      final value = await _invoke<Object?>('audioInputFormat');
+      if (value is! Map) return null;
+      return value.cast<String, Object?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// The platform's microphone/camera permission states, exactly as the
   /// platform reports them; null when the platform has no source.
   Future<Map<String, Object?>?> permissions() async {

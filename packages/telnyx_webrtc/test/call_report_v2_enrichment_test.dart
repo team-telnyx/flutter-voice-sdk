@@ -62,6 +62,7 @@ void main() {
             'microphone_permission': 'granted',
             'camera_permission': 'denied',
           },
+        'audioInputFormat' => const {'sampleRate': 48000, 'channelCount': 1},
         _ => null,
       };
     });
@@ -286,6 +287,20 @@ void main() {
       final extra = created['extra'] as Map;
       expect(extra['microphone_permission'], 'granted');
       expect(extra['camera_permission'], 'denied');
+    });
+
+    test('the audio device module recording format is read once', () async {
+      final owner = CallReportV2Owner(
+        'test',
+        const CallReportV2Options(sdkInstanceId: 'instance-audio-format'),
+      )..hostEventFacts = true;
+      addTearDown(owner.shutdown);
+      await owner.sdkCreatedEnrichmentForTest;
+      expect(owner.audioInputFormat, {'sampleRate': 48000, 'channelCount': 1});
+      expect(
+        nativeCalls.where((c) => c.method == 'audioInputFormat'),
+        hasLength(1),
+      );
     });
   });
 }
