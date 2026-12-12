@@ -59,12 +59,25 @@ const Duration _operationRetryDelay = Duration(seconds: 2);
 const Duration _flushPollInterval = Duration(milliseconds: 25);
 
 final class _Operation {
-  _Operation(this.run, this.rejected, this.critical);
+  _Operation(this.run, this.rejected, this.critical,
+      {this.fact, this.expendable = false});
   final Future<void> Function(TelnyxV2Client) run;
   final void Function()? rejected;
   final bool critical;
+
+  /// The single fact this operation submits, when it is a plain submit:
+  /// consecutive plain submits leave in one bridge batch.
+  final TelnyxV2Fact? fact;
+
+  /// A forwarded log line: under ingress pressure it yields its queue slot
+  /// to a structured fact (signaling frame, state, stats).
+  final bool expendable;
   int attempts = 0;
 }
+
+/// Most facts one queue drain step hands the bridge in one `submit` batch
+/// (the bridge accepts up to 100).
+const int _submitBatchLimit = 50;
 
 /// Immutable per-Call bridge lease. This only rejects stale host callbacks; KMP owns reporting state.
 final class CallReportV2Call {
@@ -1362,10 +1375,29 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     Future<void> Function(TelnyxV2Client) operation, {
     bool critical = false,
     void Function()? rejected,
+    TelnyxV2Fact? fact,
+    bool expendable = false,
   }) {
     if (!enabled) {
       rejected?.call();
       return;
+    }
+    if (_pending.length >= 128 && !expendable) {
+      // A burst of forwarded log lines must not crowd out a structured fact
+      // (a trickle answer's endOfCandidates frame): the oldest queued log
+      // line yields its slot.
+      _Operation? victim;
+      for (final queued in _pending) {
+        if (queued.expendable) {
+          victim = queued;
+          break;
+        }
+      }
+      if (victim != null) {
+        _pending.remove(victim);
+        droppedIngress++;
+        victim.rejected?.call();
+      }
     }
     if (_pending.length >= 128) {
       droppedIngress++;
@@ -1374,7 +1406,8 @@ final class CallReportV2Owner with WidgetsBindingObserver {
         shutdown(); // Auth transitions cannot silently leave the previous credentials active.
       return;
     }
-    _pending.add(_Operation(operation, rejected, critical));
+    _pending.add(_Operation(operation, rejected, critical,
+        fact: fact, expendable: expendable));
     if (!_working) unawaited(_drain());
   }
 
@@ -1389,6 +1422,14 @@ final class CallReportV2Owner with WidgetsBindingObserver {
             // Configure failed; the owner is parked and facts are rejected.
             rejectedOperations++;
             operation.rejected?.call();
+            continue;
+          }
+          if (operation.fact != null &&
+              operation.attempts == 0 &&
+              _pending.isNotEmpty &&
+              _pending.first.fact != null &&
+              _pending.first.attempts == 0) {
+            await _submitBatch(client, operation);
             continue;
           }
           await operation.run(client).timeout(const Duration(seconds: 3));
@@ -1412,6 +1453,31 @@ final class CallReportV2Owner with WidgetsBindingObserver {
       }
     } finally {
       _working = false;
+    }
+  }
+
+  /// Hands [first] and the plain submits queued right behind it to the
+  /// bridge as one batch, so an ICE-gathering burst drains in a few platform
+  /// calls instead of one per fact. A batch the bridge refuses (size bound,
+  /// one malformed fact, transport outage) is put back, flagged as tried, so
+  /// each fact then runs alone with the usual retry and rejection rules.
+  Future<void> _submitBatch(TelnyxV2Client client, _Operation first) async {
+    final batch = <_Operation>[first];
+    while (batch.length < _submitBatchLimit &&
+        _pending.isNotEmpty &&
+        _pending.first.fact != null &&
+        _pending.first.attempts == 0) {
+      batch.add(_pending.removeFirst());
+    }
+    try {
+      await client
+          .submit([for (final operation in batch) operation.fact!]).timeout(
+              const Duration(seconds: 3));
+    } catch (_) {
+      for (final operation in batch.reversed) {
+        operation.attempts++;
+        _pending.addFirst(operation);
+      }
     }
   }
 
@@ -1678,8 +1744,11 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     });
   }
 
-  void _submit(TelnyxV2Fact fact) =>
-      _enqueue((client) => client.submit([fact]));
+  void _submit(TelnyxV2Fact fact, {bool expendable = false}) => _enqueue(
+        (client) => client.submit([fact]),
+        fact: fact,
+        expendable: expendable,
+      );
 
   /// Forwards one SDK log line to the V2 report as one categorized `logs`
   /// event (the KMP `categorizeLog` classes it like the JS categories
@@ -1705,10 +1774,12 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     final summary = logRateCap.admit();
     if (summary < 0) return;
     if (summary > 0) {
-      _submit(TelnyxV2Fact.logEntry(
-          'info', 'V2 log rate cap: dropped $summary lines'));
+      _submit(
+          TelnyxV2Fact.logEntry(
+              'info', 'V2 log rate cap: dropped $summary lines'),
+          expendable: true);
     }
-    _submit(TelnyxV2Fact.logEntry(wireLevel, message));
+    _submit(TelnyxV2Fact.logEntry(wireLevel, message), expendable: true);
   }
 
   /// Wire vocabulary for forwarded log lines; unmapped levels are not
