@@ -886,6 +886,44 @@ final class CallReportV2MediaTracker {
   double get pairChanges => _pairChanges.toDouble();
 }
 
+/// Visibility of a Flutter lifecycle state, like Android's process
+/// lifecycle (started = visible): `resumed` and `inactive` are visible,
+/// `hidden`, `paused` and `detached` are not.
+@visibleForTesting
+bool? v2AppForeground(AppLifecycleState? state) => switch (state) {
+      null => null,
+      AppLifecycleState.resumed || AppLifecycleState.inactive => true,
+      AppLifecycleState.hidden ||
+      AppLifecycleState.paused ||
+      AppLifecycleState.detached =>
+        false,
+    };
+
+/// The app_state_changed fact for [state], or null when the visibility did
+/// not change (Flutter steps through inactive/hidden/paused for one move).
+/// The visibility it left travels as previous_state (KMP only knows earlier
+/// appState facts, not the baseline seeded at attach); `extra.trigger` is
+/// the lifecycle state that caused the move.
+@visibleForTesting
+TelnyxV2Fact? v2AppStateFact(
+    bool? previousForeground, AppLifecycleState state) {
+  final foreground = v2AppForeground(state)!;
+  if (previousForeground == foreground) return null;
+  // Like native: a foreground start is the runtime's default and stays
+  // silent; a background start is still reported.
+  if (previousForeground == null && foreground) return null;
+  String name(bool visible) => visible ? 'foreground' : 'background';
+  return TelnyxV2Fact.appState(
+    foreground ? V2AppState.foreground : V2AppState.background,
+  ).withPayload(
+    fields: {
+      if (previousForeground != null)
+        'previous_state': name(previousForeground),
+    },
+    extra: {'trigger': state.name},
+  );
+}
+
 /// Bounded scheduling and scoped native handles only. No Dart telemetry reducer or socket.
 final class CallReportV2Owner with WidgetsBindingObserver {
   CallReportV2Owner(
@@ -925,6 +963,9 @@ final class CallReportV2Owner with WidgetsBindingObserver {
     try {
       _binding = WidgetsBinding.instance;
       _binding!.addObserver(this);
+      // Like native's appStateSeed: the visibility at attach is the baseline,
+      // not a change. Unknown (no lifecycle reported yet) stays unknown.
+      _appForeground = v2AppForeground(_binding!.lifecycleState);
     } catch (_) {}
     construction.stop();
     _timeline = V2SessionTimeline(
@@ -1101,6 +1142,9 @@ final class CallReportV2Owner with WidgetsBindingObserver {
   bool _working = false, _closed = false;
   Future<void>? _cleanup;
   WidgetsBinding? _binding;
+
+  /// The last visibility reported (or seeded at attach); null while unknown.
+  bool? _appForeground;
   int droppedIngress = 0, rejectedOperations = 0;
   String _loginType, _environment;
   TelnyxV2Fact? _pendingSdkCreated, _pendingSdkCreationStarted;
@@ -1306,10 +1350,9 @@ final class CallReportV2Owner with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final foreground = state == AppLifecycleState.resumed;
-    final fact = TelnyxV2Fact.appState(
-      foreground ? V2AppState.foreground : V2AppState.background,
-    );
+    final fact = v2AppStateFact(_appForeground, state);
+    _appForeground = v2AppForeground(state);
+    if (fact == null) return;
     // Visibility is an observation, not permission to park an active VoIP report socket.
     // Native OS lifecycle owners may explicitly suspend when execution is actually unavailable.
     _enqueue((client) => client.submit([fact]));

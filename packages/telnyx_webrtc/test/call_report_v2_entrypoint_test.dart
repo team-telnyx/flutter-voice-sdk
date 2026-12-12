@@ -145,6 +145,21 @@ void main() {
     expect(nativeCalls.any((call) => call.method == 'shutdown'), isTrue);
   });
 
+  test('app visibility follows the Android process lifecycle', () {
+    expect(v2AppForeground(null), isNull);
+    expect(v2AppForeground(AppLifecycleState.resumed), isTrue);
+    expect(v2AppForeground(AppLifecycleState.inactive), isTrue);
+    expect(v2AppForeground(AppLifecycleState.hidden), isFalse);
+    expect(v2AppForeground(AppLifecycleState.paused), isFalse);
+    expect(v2AppForeground(AppLifecycleState.detached), isFalse);
+    expect(v2AppStateFact(true, AppLifecycleState.inactive), isNull);
+    expect(v2AppStateFact(false, AppLifecycleState.paused), isNull);
+    expect(v2AppStateFact(true, AppLifecycleState.hidden), isNotNull);
+    // Unknown baseline: a foreground start is silent, a background one not.
+    expect(v2AppStateFact(null, AppLifecycleState.resumed), isNull);
+    expect(v2AppStateFact(null, AppLifecycleState.paused), isNotNull);
+  });
+
   test('blocked native startup keeps SDK ingress bounded and counts losses',
       () async {
     final startup = Completer<String>();
@@ -284,6 +299,13 @@ void main() {
       () async {
     final owner =
         CallReportV2Owner('test', const CallReportV2Options(captureOnly: true));
+    // Flutter steps through inactive/hidden/paused for one move to the
+    // background: only the visibility changes are reported.
+    owner.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    owner.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    owner.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    owner.didChangeAppLifecycleState(AppLifecycleState.paused);
+    owner.didChangeAppLifecycleState(AppLifecycleState.hidden);
     owner.didChangeAppLifecycleState(AppLifecycleState.inactive);
     owner.didChangeAppLifecycleState(AppLifecycleState.resumed);
     await owner.capturedFrames();
@@ -294,8 +316,14 @@ void main() {
         .where((c) => c.method == 'submit')
         .expand((c) => (c.arguments as Map)['facts'] as List)
         .cast<Map>();
-    expect(facts.where((f) => f['type'] == 'appState').map((f) => f['state']),
-        ['background', 'foreground']);
+    final appStates = facts.where((f) => f['type'] == 'appState').toList();
+    expect(appStates.map((f) => f['state']), ['background', 'foreground']);
+    expect(appStates.map((f) => (f['extra'] as Map)['trigger']),
+        ['hidden', 'inactive']);
+    expect((appStates.last['fields'] as Map)['previous_state'], 'background');
+    // The visible baseline (seeded at attach or first observed) is the first
+    // move's previous_state.
+    expect((appStates.first['fields'] as Map)['previous_state'], 'foreground');
     owner.shutdown();
     await owner.capturedFrames();
   });
