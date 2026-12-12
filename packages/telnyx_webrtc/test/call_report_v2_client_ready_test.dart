@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_webrtc/config/telnyx_config.dart';
+import 'package:telnyx_webrtc/model/gateway_state.dart';
 import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/telnyx_client.dart';
 import 'package:telnyx_webrtc/tx_socket.dart';
@@ -140,8 +141,9 @@ void main() {
     expect(reged, isNot(-1));
     expect(reged, lessThan(ready.single));
 
-    // A recovery reconnect keeps the REGED registration and polls no
-    // gateway: its clientReady notification is the ready point.
+    // A recovery reconnect keeps the REGED registration: its clientReady
+    // notification is the ready point, and it polls the gateway for
+    // observation only (JS/native parity).
     socket.receive({
       'jsonrpc': '2.0',
       'id': 'ready-2',
@@ -152,10 +154,30 @@ void main() {
     });
     await pumpEventQueue();
     await client.callReportV2Owner.capturedFrames();
+    final polls =
+        socket.sent.where((m) => m['method'] == 'telnyx_rtc.gatewayState');
+    expect(polls, hasLength(2));
+    expect(facts().where((f) => f['type'] == 'clientReady'), hasLength(2));
+
+    // Its answer is reported, never acted on: even a non-REGED state
+    // leaves the registration alone.
+    final gatewayFacts = facts().where((f) => f['type'] == 'gateway').length;
+    socket.receive({
+      'jsonrpc': '2.0',
+      'id': polls.last['id'],
+      'result': {
+        'params': {'state': 'FAIL_WAIT'},
+        'sessid': 'server-session',
+      },
+    });
+    await pumpEventQueue();
+    await client.callReportV2Owner.capturedFrames();
+    expect(facts().where((f) => f['type'] == 'gateway'),
+        hasLength(gatewayFacts + 1));
+    expect(client.gatewayState, GatewayState.reged);
     expect(
       socket.sent.where((m) => m['method'] == 'telnyx_rtc.gatewayState'),
-      hasLength(1),
+      hasLength(2),
     );
-    expect(facts().where((f) => f['type'] == 'clientReady'), hasLength(2));
   });
 }

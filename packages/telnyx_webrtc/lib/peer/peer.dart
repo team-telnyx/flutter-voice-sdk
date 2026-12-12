@@ -2138,9 +2138,10 @@ class Peer {
         _v2SampleClock
           ..reset()
           ..start();
-        binding?.statsSampleObserved();
         // First-packet marks, from the first V2 stats sample whose counters
-        // moved, measured against the LatencyTracker call start.
+        // moved, measured against the LatencyTracker call start. They are
+        // recorded before the sample is noted: the first post-ICE sample
+        // emits call_timings, which must already carry this sample's marks.
         final elapsed = _txClient.latencyTracker.elapsedSinceCallStart(callId);
         if (elapsed != null) {
           if ((numbers['out.packetsSent'] ?? 0) > 0) {
@@ -2150,6 +2151,7 @@ class Peer {
             binding?.timing('first_packet_received_ms', elapsed);
           }
         }
+        binding?.statsSampleObserved();
         binding?.stats(epoch, numbers, intervalMs, pair?.id);
         _reportV2RemoteCandidate(pair, reports, binding);
         await _emitV2MediaSnapshot(

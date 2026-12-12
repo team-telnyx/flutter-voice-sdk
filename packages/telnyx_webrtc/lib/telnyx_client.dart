@@ -5804,6 +5804,13 @@ class TelnyxClient {
                   stateMessage.resultParams?.stateParams?.state;
               if (observedGateway != null)
                 callReportV2Owner.gateway(observedGateway, source: 'result');
+              if (stateMessage.id != null &&
+                  stateMessage.id == _v2ObservedGatewayRpcId) {
+                // Observation-only reconnect poll: reported above, never
+                // touches registration, timers or errors.
+                _v2ObservedGatewayRpcId = null;
+                return;
+              }
               switch (stateMessage.resultParams?.stateParams?.state) {
                 case GatewayState.reged:
                   {
@@ -6156,9 +6163,11 @@ class TelnyxClient {
                     }
                   } else {
                     // Already REGED (a recovery reconnect keeps the gateway
-                    // registration and polls no gateway): this notification
-                    // is the session's ready point, so V2 reports it here.
+                    // registration): this notification is the session's
+                    // ready point, so V2 reports it here and polls the
+                    // gateway for observation only.
                     callReportV2Owner.clientReady();
+                    _requestGatewayObservation();
                     final message = TelnyxMessage(
                       socketMethod: SocketMethod.clientReady,
                       message: clientReadyMessage,
@@ -6853,6 +6862,32 @@ class TelnyxClient {
 
       txSocket.send(jsonGatewayRequestMessage);
     }
+  }
+
+  /// The outstanding observation-only gateway poll sent by
+  /// [_requestGatewayObservation].
+  String? _v2ObservedGatewayRpcId;
+
+  /// JS parity (VertoHandler ClientReady -> _checkGateway; native
+  /// requestGatewayObservation): every client_ready, a reconnect's included,
+  /// polls gatewayState, so a reconnect during a call reports
+  /// gateway_check_started/succeeded and gateway_state on that call.
+  /// Observation only, and only while call reporting is on: the answer never
+  /// touches registration, timers or errors.
+  void _requestGatewayObservation() {
+    if (!callReportV2Owner.enabled) return;
+    final id = const Uuid().v4();
+    _v2ObservedGatewayRpcId = id;
+    txSocket.send(
+      jsonEncode(
+        GatewayRequestMessage(
+          id: id,
+          method: SocketMethod.gatewayState,
+          params: GatewayRequestStateParams(),
+          jsonrpc: JsonRPCConstant.jsonrpc,
+        ),
+      ),
+    );
   }
 
   void _invalidateGatewayResponseTimer() {
