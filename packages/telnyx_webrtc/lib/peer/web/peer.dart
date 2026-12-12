@@ -46,6 +46,11 @@ typedef GetUserMediaFn = Future<MediaStream> Function(
 
 /// Represents a peer in the WebRTC communication.
 class Peer {
+  // Call Report V2 native bridge intentionally excludes Flutter web. Keep shared call
+  // teardown source-compatible without creating a web collector/transport.
+  Future<void> captureFinalV2Stats(String callId) async {}
+  double? get existingCallDurationMs => null;
+
   /// Optional override for `getUserMedia`, used to exercise the media-permission
   /// recovery flow (VSDK-417) deterministically in tests. When null the real
   /// `navigator.mediaDevices.getUserMedia` is used.
@@ -188,9 +193,17 @@ class Peer {
     };
   }
 
-  /// Builds the ICE configuration based on the forceRelayCandidate setting
+  /// Builds the ICE configuration based on the forceRelayCandidate setting.
+  ///
+  /// The peer-connection policies are always spelled out: the values match
+  /// the libwebrtc defaults flutter_webrtc applies (balanced bundle,
+  /// required RTCP mux, empty candidate pool), so the configuration the SDK
+  /// reports is the configuration the PC really runs with.
   Map<String, dynamic> _buildIceConfiguration() {
-    final config = Map<String, dynamic>.from(_iceServers);
+    final config = Map<String, dynamic>.from(_iceServers)
+      ..['bundlePolicy'] = 'balanced'
+      ..['rtcpMuxPolicy'] = 'require'
+      ..['iceCandidatePoolSize'] = 0;
 
     if (_forceRelayCandidate) {
       // When forceRelayCandidate is enabled, only use TURN relay candidates

@@ -30,6 +30,7 @@ This is the quickest way to implement the SDK with minimal setup and configurati
   - [Creating a call invitation](#creating-a-call-invitation)
   - [Accepting a call](#accepting-a-call)
   - [Decline / End Call](#decline--end-call)
+  - [Call Report V2 (telemetry)](#call-report-v2-telemetry)
   - [DTMF (Dual Tone Multi Frequency)](#dtmf-dual-tone-multi-frequency)
   - [Mute a call](#mute-a-call)
   - [Toggle loud speaker](#toggle-loud-speaker)
@@ -304,6 +305,27 @@ In order to end a call, we can get a stored instance of Call and call the .endCa
       _telnyxClient.createCall().endCall(_incomingInvite?.callID);
     }
 ```
+
+### Call Report V2 (telemetry)
+
+When V2 reporting is enabled, ending a call queues its final records (`call_ended`,
+last metrics, call summary), which reach the telemetry proxy shortly after the hang-up.
+If your app owns its own call foreground service (Android 15+ blocks background network
+about 5 s after your app leaves the foreground, so stopping that service immediately
+would leave the final records queued until the next push or foreground event): end the
+call first, then await the flush before stopping your foreground service:
+
+```dart
+    // End the call without waiting; only the service stop waits for the flush.
+    await _telnyxClient.awaitCallReportV2Flush(); // bounded, at most 4 s (drain + 2 s linger)
+    stopYourForegroundService();
+```
+
+`awaitCallReportV2Flush` returns promptly when reporting is disabled or capture-only, and
+is always best effort: a returned `true` means the records left the local queue and
+lingered, never that the server acknowledged them (the runtime exposes no acks). Run it
+off your call's critical path: never block the hang-up itself, and stop the service even
+if the flush times out.
 
 ### DTMF (Dual Tone Multi Frequency)
 

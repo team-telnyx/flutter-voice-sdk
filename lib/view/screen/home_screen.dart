@@ -45,11 +45,18 @@ class _HomeScreenState extends State<HomeScreen> {
     super.didChangeDependencies();
     if (!_hasInitializedEnvironment) {
       _hasInitializedEnvironment = true;
-      // Schedule the environment initialization after the build phase
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      // Schedule the environment initialization after the build phase, and
+      // only once the persisted environment flag is loaded: applying the
+      // pre-load default (production) here would put the client on the wrong
+      // host until the next connect.
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
         final profileProvider = context.read<ProfileProvider>();
-        context.read<TelnyxClientViewModel>()
-          ..setDevEnvironment(profileProvider.isDevEnvironment);
+        final viewModel = context.read<TelnyxClientViewModel>();
+        if (!profileProvider.isLoaded) {
+          await profileProvider.ready;
+        }
+        if (!mounted) return;
+        viewModel.setDevEnvironment(profileProvider.isDevEnvironment);
       });
     }
   }
@@ -417,19 +424,15 @@ class _HomeScreenState extends State<HomeScreen> {
                           isLoading: viewModel.loggingIn,
                           onPressed: selectedProfile != null
                               ? () async {
-                                  // Apply environment setting before connecting
-                                  final profileProvider =
-                                      context.read<ProfileProvider>();
-                                  viewModel.setDevEnvironment(
-                                    profileProvider.isDevEnvironment,
-                                  );
-
+                                  // The view model awaits the persisted
+                                  // environment flag and applies the matching
+                                  // host before connecting.
                                   final config =
                                       await selectedProfile.toTelnyxConfig();
                                   if (config is TokenConfig) {
-                                    viewModel.loginWithToken(config);
+                                    await viewModel.loginWithToken(config);
                                   } else if (config is CredentialConfig) {
-                                    viewModel.login(config);
+                                    await viewModel.login(config);
                                   }
                                 }
                               : null,

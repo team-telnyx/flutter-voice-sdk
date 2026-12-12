@@ -9,6 +9,7 @@ import 'package:logger/logger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telnyx_flutter_webrtc/file_logger.dart';
 import 'package:telnyx_flutter_webrtc/model/call_history_entry.dart';
+import 'package:telnyx_flutter_webrtc/provider/profile_provider.dart';
 import 'package:telnyx_flutter_webrtc/service/call_history_service.dart';
 import 'package:telnyx_flutter_webrtc/utils/background_detector.dart';
 import 'package:telnyx_flutter_webrtc/utils/secure_credential_store.dart';
@@ -37,6 +38,7 @@ import 'package:telnyx_webrtc/model/tx_server_configuration.dart';
 import 'package:telnyx_flutter_webrtc/utils/config_helper.dart';
 import 'package:telnyx_flutter_webrtc/utils/media_recovery_helper.dart';
 import 'package:telnyx_flutter_webrtc/utils/call_acceptance_guard.dart';
+import 'package:telnyx_flutter_webrtc/utils/android_callkit_flush_stop.dart';
 import 'package:telnyx_flutter_webrtc/service/notification_service.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
 
@@ -53,6 +55,12 @@ class TelnyxClientViewModel with ChangeNotifier {
   final logger = Logger();
   final TelnyxClient _telnyxClient = TelnyxClient();
   final SecureCredentialStore _secureCredentials = SecureCredentialStore();
+
+  /// The SDK client owned by this view model. Exposed so push-notification
+  /// surfaces (FCM, flutter_callkit_incoming, PushKit handlers) can report
+  /// their native-push observations through the optional Call Report V2
+  /// reporting hooks without the SDK inventing anything it cannot see.
+  TelnyxClient get telnyxClient => _telnyxClient;
 
   bool _registered = false;
   bool _connected = false;
@@ -223,6 +231,69 @@ class TelnyxClientViewModel with ChangeNotifier {
       _ignoreAndroidCallKitEventsUntil = null;
     }
     return shouldIgnore;
+  }
+
+  /// Whether an Android CallKit `ended` event for [eventCallId] is a user end
+  /// gesture: the call it names is still live locally and was not already
+  /// ended by the app or the SDK. flutter_callkit_incoming re-emits
+  /// `actionCallEnded` for a call the app tears down itself (for example
+  /// after a remote hangup or an in-app end); those events carry no user
+  /// intent and must not be reported as an end action.
+  bool shouldReportAndroidCallKitEnd(String? eventCallId) {
+    if (eventCallId == null || eventCallId.isEmpty) {
+      return false;
+    }
+    final call = currentCall;
+    if (call == null || call.callId != eventCallId) {
+      return false;
+    }
+    switch (call.callState) {
+      case CallState.done:
+      case CallState.error:
+      case CallState.dropped:
+        return false;
+      default:
+        return true;
+    }
+  }
+
+  /// The deferred CallKit teardown for ended calls (t057): the
+  /// flutter_callkit_incoming foreground service stops only after the
+  /// Call Report V2 records of the ended call are flushed, so a backgrounded
+  /// app keeps its network long enough to deliver them. Never called on iOS
+  /// or web (iOS ends CallKit calls immediately, unchanged).
+  AndroidCallkitFlushStop? _androidCallkitFlushStop;
+
+  AndroidCallkitFlushStop get androidCallkitFlushStop =>
+      _androidCallkitFlushStop ??= AndroidCallkitFlushStop(
+        flush: _telnyxClient.awaitCallReportV2Flush,
+        endCallkit: (ids, {required clearAll}) async {
+          // The plugin re-emits `actionCallEnded`/`actionCallDecline` for
+          // entries the app tears down itself; suppress the surface report
+          // for this window, as the immediate teardowns do today.
+          _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
+            const Duration(seconds: 2),
+          );
+          if (clearAll) {
+            await FlutterCallkitIncoming.endAllCalls();
+            return;
+          }
+          for (final id in ids) {
+            await FlutterCallkitIncoming.endCall(id);
+          }
+        },
+        callkitLive: () => true,
+        callActive: () =>
+            _telnyxClient.calls.isNotEmpty || _incomingInvite != null,
+      );
+
+  /// Ends the CallKit call [callId] (which stops the plugin's call foreground
+  /// service) after the Call Report V2 flush of the ended call completes
+  /// (bounded). With [clearAll] every CallKit entry is ended once no call is
+  /// live. Android-only: a no-op elsewhere.
+  void scheduleAndroidCallKitEnd(String? callId, {bool clearAll = false}) {
+    if (kIsWeb || !Platform.isAndroid) return;
+    androidCallkitFlushStop.schedule(callId: callId, clearAll: clearAll);
   }
 
   /// State flow for inbound audio levels list
@@ -415,9 +486,13 @@ class TelnyxClientViewModel with ChangeNotifier {
 
           if (!kIsWeb) {
             if (currentCall?.callId != null || _incomingInvite != null) {
-              FlutterCallkitIncoming.endCall(
-                currentCall?.callId ?? _incomingInvite?.callID! ?? '',
-              );
+              final callKitId =
+                  currentCall?.callId ?? _incomingInvite?.callID ?? '';
+              if (Platform.isAndroid) {
+                scheduleAndroidCallKitEnd(callKitId);
+              } else {
+                FlutterCallkitIncoming.endCall(callKitId);
+              }
             }
           }
           break;
@@ -648,12 +723,16 @@ class TelnyxClientViewModel with ChangeNotifier {
               // End the specific CallKit call for the BYE'd call
               if (!kIsWeb && byeCallId != null) {
                 try {
-                  if (Platform.isAndroid && byeCallId != currentCall?.callId) {
-                    _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
-                      const Duration(seconds: 1),
-                    );
+                  if (Platform.isAndroid) {
+                    if (byeCallId != currentCall?.callId) {
+                      _ignoreAndroidCallKitEventsUntil = DateTime.now().add(
+                        const Duration(seconds: 1),
+                      );
+                    }
+                    scheduleAndroidCallKitEnd(byeCallId);
+                  } else {
+                    await FlutterCallkitIncoming.endCall(byeCallId);
                   }
-                  await FlutterCallkitIncoming.endCall(byeCallId);
                 } catch (e) {
                   logger.w('Failed to end CallKit call $byeCallId: $e');
                 }
@@ -710,6 +789,7 @@ class TelnyxClientViewModel with ChangeNotifier {
                   'TxClientViewModel :: BYE for $byeCallId, no remaining calls. Going idle.',
                 );
                 callState = CallStateStatus.idle;
+                await _clearLingeringAndroidCallKit();
 
                 // Handle iOS push-specific cleanup
                 if (!kIsWeb && Platform.isIOS) {
@@ -900,6 +980,20 @@ class TelnyxClientViewModel with ChangeNotifier {
     }
   }
 
+  /// Clears every flutter_callkit_incoming entry once no call remains.
+  ///
+  /// On Android the CallKit entry is keyed by the push `call_id`, which can
+  /// differ from the SDK call id a BYE names, so ending by the BYE'd id can
+  /// leave the accepted push call in `activeCalls()`. The launch-time
+  /// fallback in `getInitialPushData` would then re-handle that finished call
+  /// on every later launch (an `isAnswer` push that times out). The
+  /// `actionCallEnded` events this triggers are ignored: no call is live.
+  Future<void> _clearLingeringAndroidCallKit() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    TelnyxClient.clearPushMetaData();
+    scheduleAndroidCallKitEnd(null, clearAll: true);
+  }
+
   void _endCallFromPush(bool fromBye) {
     if (!kIsWeb && Platform.isIOS) {
       // end Call for Callkit on iOS
@@ -917,15 +1011,19 @@ class TelnyxClientViewModel with ChangeNotifier {
     resetCallInfo();
   }
 
-  void handlePushNotification(
+  Future<void> handlePushNotification(
     PushMetaData pushMetaData,
     CredentialConfig? credentialConfig,
     TokenConfig? tokenConfig,
-  ) {
+  ) async {
     logger.i(
       'TelnyxClientViewModel.handlePushNotification: Called with PushMetaData: ${pushMetaData.toJson()}',
     );
-    _telnyxClient.handlePushNotification(
+    // The persisted environment flag must be loaded (and its host applied)
+    // before the SDK opens the socket; otherwise a fresh-launch push answer
+    // would dial PROD while the footer shows "Development".
+    await ensureEnvironmentApplied();
+    await _telnyxClient.handlePushNotification(
       pushMetaData,
       credentialConfig,
       tokenConfig,
@@ -941,6 +1039,28 @@ class TelnyxClientViewModel with ChangeNotifier {
     _connected = false; // Will be updated by onConnectionStateChanged callback
     _isAssistantMode = false;
     notifyListeners();
+  }
+
+  /// The [ProfileProvider] this view model derives the environment flag from.
+  /// Attached by main.dart so every connect path reads the same persisted
+  /// value the UI footer shows.
+  ProfileProvider? _profileProvider;
+
+  /// Attaches the shared [ProfileProvider] instance. Call once during app
+  /// startup, before any connect path can run.
+  void attachProfileProvider(ProfileProvider provider) {
+    _profileProvider = provider;
+  }
+
+  /// Awaits persisted profile state and applies the matching server
+  /// configuration so the socket host matches the environment the footer
+  /// shows. Connect paths must call this before opening a socket.
+  Future<void> ensureEnvironmentApplied() async {
+    final provider = _profileProvider;
+    if (provider != null && !provider.isLoaded) {
+      await provider.ready;
+    }
+    setDevEnvironment(provider?.isDevEnvironment ?? false);
   }
 
   /// Sets the server environment for TURN/STUN servers.
@@ -960,42 +1080,45 @@ class TelnyxClientViewModel with ChangeNotifier {
     notifyListeners();
   }
 
-  void login(CredentialConfig credentialConfig) async {
+  Future<void> login(CredentialConfig credentialConfig) async {
     _loggingIn = true;
     notifyListeners();
 
     _localName = credentialConfig.sipCallerIDName;
     _localNumber = credentialConfig.sipCallerIDNumber;
     _credentialConfig = credentialConfig;
+    await ensureEnvironmentApplied();
     _telnyxClient.connectWithCredential(credentialConfig);
     observeResponses();
   }
 
-  void loginWithToken(TokenConfig tokenConfig) {
+  Future<void> loginWithToken(TokenConfig tokenConfig) async {
     _loggingIn = true;
     notifyListeners();
 
     _localName = tokenConfig.sipCallerIDName;
     _localNumber = tokenConfig.sipCallerIDNumber;
     _tokenConfig = tokenConfig;
+    await ensureEnvironmentApplied();
     _telnyxClient.connectWithToken(tokenConfig);
     observeResponses();
   }
 
-  void anonymousLogin({
+  Future<void> anonymousLogin({
     required String targetId,
     String targetType = 'ai_assistant',
     String? targetVersionId,
     String? conversationId,
     Map<String, dynamic>? userVariables,
     bool reconnection = false,
-  }) {
+  }) async {
     _loggingIn = true;
     _isAssistantMode = true;
     notifyListeners();
 
     _localName = 'Anonymous User';
     _localNumber = 'anonymous';
+    await ensureEnvironmentApplied();
     _telnyxClient.anonymousLogin(
       targetId: targetId,
       targetType: targetType,
@@ -1115,6 +1238,10 @@ class TelnyxClientViewModel with ChangeNotifier {
         );
       });
     }
+
+    // Host-side answer gesture observed at the SDK boundary; the SDK reports
+    // its own push-driven answer separately through `call_action`.
+    await telnyxClient.reportCallAction(action: 'answer', callId: invite?.callID);
 
     // Prevent processing if already connecting or ongoing
     // Note: connectingToCall check is important to prevent re-entry
@@ -1410,6 +1537,17 @@ class TelnyxClientViewModel with ChangeNotifier {
       'TelnyxClientViewModel.rejectIncomingCall: Rejecting incoming call ${_incomingInvite!.callID}',
     );
 
+    // The call is being declined: consume the stored push handoff for this
+    // call so a later launch cannot re-handle the already-declined delivery.
+    unawaited(
+      TelnyxClient.clearPushMetaDataForCall(_incomingInvite!.callID),
+    );
+    unawaited(
+      telnyxClient.reportCallAction(
+        action: 'decline',
+        callId: _incomingInvite!.callID,
+      ),
+    );
     _telnyxClient.rejectCall(_incomingInvite!.callID!);
     _incomingInvite = null;
     callState = CallStateStatus.ongoingCall; // Still in the original call
@@ -1422,6 +1560,21 @@ class TelnyxClientViewModel with ChangeNotifier {
       logger.i('Current Call is null');
     } else {
       logger.i('Current Call is not null');
+    }
+
+    // A remote hangup is not a user action: flutter_callkit_incoming
+    // re-emits `actionCallEnded` for a call the app tears down itself, and
+    // the SDK may already be tearing the call down here. Report the end user
+    // action only while the call being ended is still live locally.
+    final callToEnd = currentCall;
+    if (callToEnd != null &&
+        shouldReportAndroidCallKitEnd(callToEnd.callId)) {
+      unawaited(
+        telnyxClient.reportCallAction(
+          action: 'end',
+          callId: callToEnd.callId,
+        ),
+      );
     }
 
     if (!kIsWeb && Platform.isIOS) {
@@ -1459,9 +1612,11 @@ class TelnyxClientViewModel with ChangeNotifier {
       observeCurrentCall();
     } else if (_telnyxClient.calls.isEmpty) {
       _callState = CallStateStatus.idle;
+      unawaited(_clearLingeringAndroidCallKit());
     } else {
       // Edge case: calls map not empty but no currentCall
       _callState = CallStateStatus.idle;
+      unawaited(_clearLingeringAndroidCallKit());
     }
     notifyListeners();
   }

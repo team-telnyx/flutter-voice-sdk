@@ -11,15 +11,27 @@ class PreferencesStorage {
   /// Key for the notification settings
   static final String notificationKey = Constants.notificationKey;
 
+  /// Returns the stored push handoff (or null when none is stored), after
+  /// refreshing the local cache from the platform so a handoff written by
+  /// another isolate is observed as soon as it lands. The returned handoff is
+  /// cleared; a subsequent read sees an empty store.
   static Future<Map<String, dynamic>?> getMetaData() async {
-    final String metaData = await getString(notificationKey);
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    // The push handoff is written by another isolate (the FCM background
+    // isolate stores an accept intent, for example) that may still be
+    // running its async write while this isolate boots. Each isolate
+    // caches the values it read at getInstance() time, so without a
+    // reload the pending handoff is never seen. Reload before reading so
+    // the handoff is observed as soon as it lands.
+    await prefs.reload();
+    final String metaData = prefs.getString(notificationKey) ?? '';
     if (metaData.isEmpty) {
       GlobalLogger().d(
         'No PushMetaData found with notification key $notificationKey',
       );
       return null;
     }
-    saveMetadata('');
+    await prefs.setString(notificationKey, '');
     return jsonDecode(metaData);
   }
 

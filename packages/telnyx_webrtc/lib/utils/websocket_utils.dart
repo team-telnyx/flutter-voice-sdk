@@ -70,4 +70,12 @@ class WebSocketUtils {
     // - Custom codes not explicitly marked as clean.
     return false;
   }
+
+  /// Whether a close is the Dart equivalent of a browser WebSocket `error`
+  /// event. dart:io never surfaces a transport failure (connection reset,
+  /// software caused connection abort) as a stream error: it closes the
+  /// socket with 1002 (protocolError). JS 2.28.2 reports WEBSOCKET_ERROR
+  /// (45002) from `ws.onerror` for exactly this case, and native Android from
+  /// OkHttp `onFailure`. A peer-sent 1002 is a protocol error too.
+  static bool isTransportError(int closeCode) => closeCode == 1002;
 }
