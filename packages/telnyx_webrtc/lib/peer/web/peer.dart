@@ -122,7 +122,8 @@ class Peer {
   /// Optional stats reporter (for debug).
   WebRTCStatsReporter? _statsManager;
 
-  /// Call report collector (always enabled for post-call reporting).
+  /// Call report collector for post-call reporting; null when call reports
+  /// are disabled (`Config.enableCallReports: false`).
   CallReportCollector? _callReportCollector;
 
   /// Whether the latest call diagnostics justify relay-only recovery.
@@ -1289,6 +1290,10 @@ class Peer {
   @visibleForTesting
   CallReportOptions get callReportOptionsForTest => _callReportOptions;
 
+  /// Test seam: the active call report collector, null when disabled.
+  @visibleForTesting
+  CallReportCollector? get callReportCollectorForTest => _callReportCollector;
+
   /// Cache a [ClientSummary] built from the active [Config] so it can be
   /// included in the final call report payload. Should be called at call
   /// start (e.g. from `invite()` / `answer()`). This is deliberately a
@@ -1333,11 +1338,13 @@ class Peer {
     String? destinationNumber,
     String? callerNumber,
   }) async {
-    // Create log collector
-    _callReportLogCollector = CallReportLogCollector(
-      maxEntries: _callReportMaxLogEntries,
-      logLevel: _callReportLogLevel,
-    );
+    // Create log collector (its entries only ever ship inside a call report)
+    _callReportLogCollector = _callReportOptions.enabled
+        ? CallReportLogCollector(
+            maxEntries: _callReportMaxLogEntries,
+            logLevel: _callReportLogLevel,
+          )
+        : null;
 
     // Log call started event
     _callReportLogCollector?.logCallStarted(
@@ -1361,18 +1368,28 @@ class Peer {
       telnyxLegId: _callReportTelnyxLegId,
     );
 
-    // Always start call report collector (for post-call reporting)
-    _callReportCollector = CallReportCollector(
-      options: _callReportOptions,
-      logCollector: _callReportLogCollector,
-    );
-    _callReportCollector?.start(pc);
-    GlobalLogger().d('Peer :: CallReportCollector started for $callId');
+    // Call report collector (for post-call reporting), unless disabled via
+    // Config.enableCallReports.
+    final callReportCollector = _callReportOptions.enabled
+        ? CallReportCollector(
+            options: _callReportOptions,
+            logCollector: _callReportLogCollector,
+          )
+        : null;
+    _callReportCollector = callReportCollector;
+    if (callReportCollector == null) {
+      GlobalLogger().d(
+        'Peer :: Call reports disabled; CallReportCollector not started for $callId',
+      );
+    } else {
+      callReportCollector.start(pc);
+      GlobalLogger().d('Peer :: CallReportCollector started for $callId');
+    }
 
     final callReportId = _txClient.callReportId;
     final host = _txClient.socketHost;
-    if (callReportId != null && host != null) {
-      _callReportCollector?.storeUploadConfig(
+    if (callReportCollector != null && callReportId != null && host != null) {
+      callReportCollector.storeUploadConfig(
         callReportId: callReportId,
         host: host,
         summary: CallSummary(
@@ -1394,7 +1411,7 @@ class Peer {
       GlobalLogger().d(
         'Peer :: Stats manager will NOT start; debug mode not enabled.',
       );
-      return true; // Return true because call report collector started
+      return true; // Call report collection (if enabled) started
     }
     _statsManager = WebRTCStatsReporter(
       _socket,
@@ -1413,9 +1430,12 @@ class Peer {
   /// Awaits final stats collection to ensure no data is lost.
   /// [callId] The ID of the call for which to stop stats.
   Future<void> stopStats(String callId) async {
-    // Stop call report collector (always) - await to capture final stats
-    await _callReportCollector?.stop();
-    GlobalLogger().i('Peer :: CallReportCollector stopped for $callId');
+    // Stop call report collector (if enabled) - await to capture final stats
+    final callReportCollector = _callReportCollector;
+    if (callReportCollector != null) {
+      await callReportCollector.stop();
+      GlobalLogger().i('Peer :: CallReportCollector stopped for $callId');
+    }
 
     // Stop WebRTC stats reporter if it was started
     if (_debug) {
@@ -1435,8 +1455,12 @@ class Peer {
     String? telnyxSessionId,
     String? telnyxLegId,
   }) async {
-    if (_callReportCollector == null) {
-      GlobalLogger().d('Peer :: No call report collector to post');
+    final callReportCollector = _callReportCollector;
+    if (callReportCollector == null) {
+      GlobalLogger().d(
+        'Peer :: No call report collector to post '
+        '(enableCallReports: ${_callReportOptions.enabled})',
+      );
       return;
     }
 
@@ -1474,14 +1498,14 @@ class Peer {
     );
 
     // Store upload config for intermediate segment flushing
-    _callReportCollector!.storeUploadConfig(
+    callReportCollector.storeUploadConfig(
       callReportId: callReportId,
       host: host,
       summary: summary,
       voiceSdkId: _txClient.voiceSdkId,
     );
 
-    await _callReportCollector!.postReport(
+    await callReportCollector.postReport(
       summary: summary,
       callReportId: callReportId,
       host: host,
