@@ -165,8 +165,9 @@ class Config {
   /// it takes precedence over the ICE servers in this configuration.
   final TxServerConfiguration? serverConfiguration;
 
-  /// Call report stats collection interval in milliseconds (default: 5000)
-  /// Call reports are always enabled — this controls the collection frequency.
+  /// Call report stats collection interval in milliseconds (default: 5000).
+  /// Also paces the quality-warning sampling used when [enableCallReports]
+  /// is false.
   final int callReportInterval;
 
   /// Minimum log level for call report structured logging (default: "debug")
@@ -176,7 +177,11 @@ class Config {
   /// Maximum number of structured log entries to buffer per call (default: 1000)
   final int callReportMaxLogEntries;
 
-  /// Enable call report stats collection (default: true)
+  /// Enable call report stats collection (default: true).
+  ///
+  /// When false, no call report is collected or uploaded (neither
+  /// intermediate segments nor the final report). Quality warnings,
+  /// `onCallQualityChange` and call recovery keep working.
   final bool enableCallReports;
 
   /// Debug output destination for call reports and diagnostics (default: [DebugOutput.socket])
