@@ -1,3 +1,7 @@
+## Unreleased
+### Fixed
+- `enableCallReports: false` now actually disables call reports (VSDK-1617): no call report collector is started and no intermediate or final report is uploaded, on native and web, for outgoing and incoming calls. Quality warnings, `onCallQualityChange` and call recovery keep working. `callReportFlushInterval` is now honored for intermediate segments (it was always 3 minutes), and `debugOutput` now reaches the call report options
+
 ## [4.6.0](https://pub.dev/packages/telnyx_webrtc/versions/4.6.0) (2026-12-11)
 ### Enhancement
 - The reconnect identity (`voice_sdk_id`, session id and pinned region) is now kept in `flutter_secure_storage` instead of plain `SharedPreferences`: Keychain with a this-device-only accessibility class on iOS (not migrated to new devices or included in iCloud backups), and Keystore-encrypted storage on Android. The stored `voice_sdk_id` now expires after 24 hours; the session id keeps its 90-second limit. Values written by earlier SDK versions are moved to secure storage on first use and deleted from plain storage. This adds `flutter_secure_storage` as a package dependency
