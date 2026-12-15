@@ -551,6 +551,27 @@ class TelnyxClient {
   Config copyConfigWithAutoRegionForTest(Config config) =>
       _copyConfigWithAutoRegion(config);
 
+  /// Test seam: apply the stored login config's call report settings to
+  /// [peer] exactly as `newInvite` / `acceptCall` do.
+  @visibleForTesting
+  void applyCallReportConfigForTest(Peer peer) => _applyCallReportConfig(
+        peer,
+        _storedCredentialConfig ?? _storedTokenConfig,
+      );
+
+  /// Passes the call report settings from [config] (SDK defaults when null)
+  /// to [peer], for both outgoing and incoming calls.
+  void _applyCallReportConfig(Peer? peer, Config? config) {
+    peer?.setCallReportConfig(
+      callReportInterval: config?.callReportInterval ?? 5000,
+      callReportLogLevel: config?.callReportLogLevel ?? 'debug',
+      callReportMaxLogEntries: config?.callReportMaxLogEntries ?? 1000,
+      enableCallReports: config?.enableCallReports ?? true,
+      callReportFlushInterval: config?.callReportFlushInterval ?? 180000,
+      debugOutput: config?.debugOutput ?? DebugOutput.socket,
+    );
+  }
+
   /// Central helper: emit a structured [TelnyxErrorEvent] via [onTelnyxError]
   /// and the [errors] stream.
   ///
@@ -2971,12 +2992,7 @@ class TelnyxClient {
     );
     // Apply call report config from stored config
     final callReportConfig = _storedCredentialConfig ?? _storedTokenConfig;
-    inviteCall.peerConnection?.setCallReportConfig(
-      callReportInterval: callReportConfig?.callReportInterval ?? 5000,
-      callReportLogLevel: callReportConfig?.callReportLogLevel ?? 'debug',
-      callReportMaxLogEntries:
-          callReportConfig?.callReportMaxLogEntries ?? 1000,
-    );
+    _applyCallReportConfig(inviteCall.peerConnection, callReportConfig);
     // Build and cache ClientSummary for call reports
     if (callReportConfig != null) {
       inviteCall.peerConnection?.setClientSummary(
@@ -3122,12 +3138,7 @@ class TelnyxClient {
     // Apply call report config from stored config
     final answerCallReportConfig =
         _storedCredentialConfig ?? _storedTokenConfig;
-    answerCall.peerConnection?.setCallReportConfig(
-      callReportInterval: answerCallReportConfig?.callReportInterval ?? 5000,
-      callReportLogLevel: answerCallReportConfig?.callReportLogLevel ?? 'debug',
-      callReportMaxLogEntries:
-          answerCallReportConfig?.callReportMaxLogEntries ?? 1000,
-    );
+    _applyCallReportConfig(answerCall.peerConnection, answerCallReportConfig);
     // Build and cache ClientSummary for call reports
     if (answerCallReportConfig != null) {
       answerCall.peerConnection?.setClientSummary(

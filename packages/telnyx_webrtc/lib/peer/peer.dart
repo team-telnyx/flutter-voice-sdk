@@ -36,6 +36,8 @@ import 'package:telnyx_webrtc/model/errors/telnyx_error_codes.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_factory.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_warning_codes.dart';
 import 'package:telnyx_webrtc/utils/stats/quality_warning_monitor.dart';
+import 'package:telnyx_webrtc/utils/stats/quality_stats_sampler.dart';
+import 'package:telnyx_webrtc/config/debug_output.dart';
 import 'package:telnyx_webrtc/model/errors/media_permission_recovery.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:telnyx_webrtc/src/recovery/call_recovery_monitor.dart';
@@ -1476,27 +1478,49 @@ class Peer {
     onDataChannel?.call(session, channel);
   }
 
-  /// Starts reporting WebRTC statistics.
-  ///
-  /// [callId] The ID of the call.
-  /// [peerId] The ID of the peer.
-  /// [onCallQualityChange] Callback for call quality updates.
-  /// Returns a [Future] that completes with true if stats reporting started successfully, false otherwise.
   /// Call report configuration options (set from Config)
-  int _callReportInterval = 5000;
+  CallReportOptions _callReportOptions = const CallReportOptions();
   String _callReportLogLevel = 'debug';
   int _callReportMaxLogEntries = 1000;
 
-  /// Set call report configuration from Config
+  /// Stats poller that feeds [_qualityWarningMonitor] when call reports are
+  /// disabled, so warnings and no-RTP recovery evidence keep working.
+  QualityStatsSampler? _qualityStatsSampler;
+
+  /// Set call report configuration from Config.
+  ///
+  /// When [enableCallReports] is false no [CallReportCollector] is created,
+  /// so no call report (intermediate segment or final upload) is sent.
   void setCallReportConfig({
     int callReportInterval = 5000,
     String callReportLogLevel = 'debug',
     int callReportMaxLogEntries = 1000,
+    bool enableCallReports = true,
+    int callReportFlushInterval = 180000,
+    DebugOutput debugOutput = DebugOutput.socket,
   }) {
-    _callReportInterval = callReportInterval;
+    _callReportOptions = CallReportOptions(
+      intervalMs: callReportInterval,
+      enabled: enableCallReports,
+      flushIntervalMs: callReportFlushInterval,
+      outputMode: debugOutput,
+    );
     _callReportLogLevel = callReportLogLevel;
     _callReportMaxLogEntries = callReportMaxLogEntries;
   }
+
+  /// Test seam: the options the next call report collector is built with.
+  @visibleForTesting
+  CallReportOptions get callReportOptionsForTest => _callReportOptions;
+
+  /// Test seam: the active call report collector, null when disabled.
+  @visibleForTesting
+  CallReportCollector? get callReportCollectorForTest => _callReportCollector;
+
+  /// Test seam: the fallback stats sampler, non-null only when call reports
+  /// are disabled and stats have started.
+  @visibleForTesting
+  QualityStatsSampler? get qualityStatsSamplerForTest => _qualityStatsSampler;
 
   /// Cache a [ClientSummary] built from the active [Config] so it can be
   /// included in the final call report payload. Should be called at call
@@ -1551,11 +1575,13 @@ class Peer {
       return false;
     }
 
-    // Create log collector
-    _callReportLogCollector = CallReportLogCollector(
-      maxEntries: _callReportMaxLogEntries,
-      logLevel: _callReportLogLevel,
-    );
+    // Create log collector (its entries only ever ship inside a call report)
+    _callReportLogCollector = _callReportOptions.enabled
+        ? CallReportLogCollector(
+            maxEntries: _callReportMaxLogEntries,
+            logLevel: _callReportLogLevel,
+          )
+        : null;
 
     // Log call started event
     _callReportLogCollector?.logCallStarted(
@@ -1579,20 +1605,30 @@ class Peer {
       telnyxLegId: _callReportTelnyxLegId,
     );
 
-    // Always start call report collector (for post-call reporting)
-    _callReportCollector = CallReportCollector(
-      options: CallReportOptions(
-        intervalMs: _callReportInterval,
-      ),
-      logCollector: _callReportLogCollector,
-    );
-    _callReportCollector?.start(peerConnection!);
-    GlobalLogger().d('Peer :: CallReportCollector started for $callId');
+    // Call report collector (for post-call reporting), unless disabled via
+    // Config.enableCallReports.
+    _qualityStatsSampler?.stop();
+    _qualityStatsSampler = null;
+    final callReportCollector = _callReportOptions.enabled
+        ? CallReportCollector(
+            options: _callReportOptions,
+            logCollector: _callReportLogCollector,
+          )
+        : null;
+    _callReportCollector = callReportCollector;
+    if (callReportCollector == null) {
+      GlobalLogger().d(
+        'Peer :: Call reports disabled; CallReportCollector not started for $callId',
+      );
+    } else {
+      callReportCollector.start(peerConnection!);
+      GlobalLogger().d('Peer :: CallReportCollector started for $callId');
+    }
 
     final callReportId = _txClient.callReportId;
     final host = _txClient.socketHost;
-    if (callReportId != null && host != null) {
-      _callReportCollector?.storeUploadConfig(
+    if (callReportCollector != null && callReportId != null && host != null) {
+      callReportCollector.storeUploadConfig(
         callReportId: callReportId,
         host: host,
         summary: CallSummary(
@@ -1634,16 +1670,26 @@ class Peer {
     );
     // Re-read the nullable monitor for every interval so shutdown can safely
     // detach it without leaving a captured callback target behind.
-    _callReportCollector?.onStatsInterval = (interval) {
+    void feedQualityWarningMonitor(StatsInterval interval) {
       _qualityWarningMonitor?.checkStats(interval);
-    };
+    }
+
+    if (callReportCollector != null) {
+      callReportCollector.onStatsInterval = feedQualityWarningMonitor;
+    } else {
+      // Warnings and stalled-media recovery must not depend on call reports.
+      _qualityStatsSampler = QualityStatsSampler(
+        intervalMs: _callReportOptions.intervalMs,
+        onStatsInterval: feedQualityWarningMonitor,
+      )..start(peerConnection!);
+    }
 
     // Only start WebRTC stats reporter if debug mode is enabled
     if (_debug == false) {
       GlobalLogger().d(
         'Peer :: Stats manager will not start. Debug mode not enabled on config',
       );
-      return true; // Return true because call report collector started
+      return true; // Call report collection / quality monitoring started
     }
 
     _statsManager = WebRTCStatsReporter(
@@ -1668,10 +1714,15 @@ class Peer {
     // cannot fire no-RTP evidence after the call is already shutting down.
     _callReportCollector?.onStatsInterval = null;
     _qualityWarningMonitor = null;
+    _qualityStatsSampler?.stop();
+    _qualityStatsSampler = null;
 
-    // Stop call report collector (always) - await to capture final stats
-    await _callReportCollector?.stop();
-    GlobalLogger().i('Peer :: CallReportCollector stopped for $callId');
+    // Stop call report collector (if enabled) - await to capture final stats
+    final callReportCollector = _callReportCollector;
+    if (callReportCollector != null) {
+      await callReportCollector.stop();
+      GlobalLogger().i('Peer :: CallReportCollector stopped for $callId');
+    }
 
     // Stop WebRTC stats reporter if it was started
     if (_debug) {
@@ -1691,8 +1742,12 @@ class Peer {
     String? telnyxSessionId,
     String? telnyxLegId,
   }) async {
-    if (_callReportCollector == null) {
-      GlobalLogger().d('Peer :: No call report collector to post');
+    final callReportCollector = _callReportCollector;
+    if (callReportCollector == null) {
+      GlobalLogger().d(
+        'Peer :: No call report collector to post '
+        '(enableCallReports: ${_callReportOptions.enabled})',
+      );
       return;
     }
 
@@ -1730,14 +1785,14 @@ class Peer {
     );
 
     // Store upload config for intermediate segment flushing
-    _callReportCollector!.storeUploadConfig(
+    callReportCollector.storeUploadConfig(
       callReportId: callReportId,
       host: host,
       summary: summary,
       voiceSdkId: _txClient.voiceSdkId,
     );
 
-    await _callReportCollector!.postReport(
+    await callReportCollector.postReport(
       summary: summary,
       callReportId: callReportId,
       host: host,
@@ -1753,6 +1808,8 @@ class Peer {
     _stopNegotiationTimer();
     _stopTrickleIceTimer();
     _statsManager?.stopStatsReporting();
+    _qualityStatsSampler?.stop();
+    _qualityStatsSampler = null;
     await _callReportCollector?.stop();
 
     if (_localStream != null) {
