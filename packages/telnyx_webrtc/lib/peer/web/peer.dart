@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:telnyx_webrtc/call.dart';
 import 'package:telnyx_webrtc/config.dart';
+import 'package:telnyx_webrtc/config/debug_output.dart';
 import 'package:telnyx_webrtc/model/call_state.dart';
 import 'package:telnyx_webrtc/model/tx_ice_server.dart';
 import 'package:telnyx_webrtc/model/jsonrpc.dart';
@@ -1257,28 +1258,36 @@ class Peer {
     onDataChannel?.call(session, channel);
   }
 
-  /// Starts WebRTC statistics reporting for the given call and peer connection.
-  ///
-  /// This only starts if debug mode is enabled.
-  /// [callId] The ID of the call.
-  /// [peerId] The ID of the peer.
-  /// [pc] The [RTCPeerConnection] to monitor.
-  /// Returns a [Future] that completes with true if stats reporting started, false otherwise.
   /// Call report configuration options (set from Config)
-  int _callReportInterval = 5000;
+  CallReportOptions _callReportOptions = const CallReportOptions();
   String _callReportLogLevel = 'debug';
   int _callReportMaxLogEntries = 1000;
 
-  /// Set call report configuration from Config
+  /// Set call report configuration from Config.
+  ///
+  /// When [enableCallReports] is false no [CallReportCollector] is created,
+  /// so no call report (intermediate segment or final upload) is sent.
   void setCallReportConfig({
     int callReportInterval = 5000,
     String callReportLogLevel = 'debug',
     int callReportMaxLogEntries = 1000,
+    bool enableCallReports = true,
+    int callReportFlushInterval = 180000,
+    DebugOutput debugOutput = DebugOutput.socket,
   }) {
-    _callReportInterval = callReportInterval;
+    _callReportOptions = CallReportOptions(
+      intervalMs: callReportInterval,
+      enabled: enableCallReports,
+      flushIntervalMs: callReportFlushInterval,
+      outputMode: debugOutput,
+    );
     _callReportLogLevel = callReportLogLevel;
     _callReportMaxLogEntries = callReportMaxLogEntries;
   }
+
+  /// Test seam: the options the next call report collector is built with.
+  @visibleForTesting
+  CallReportOptions get callReportOptionsForTest => _callReportOptions;
 
   /// Cache a [ClientSummary] built from the active [Config] so it can be
   /// included in the final call report payload. Should be called at call
@@ -1354,9 +1363,7 @@ class Peer {
 
     // Always start call report collector (for post-call reporting)
     _callReportCollector = CallReportCollector(
-      options: CallReportOptions(
-        intervalMs: _callReportInterval,
-      ),
+      options: _callReportOptions,
       logCollector: _callReportLogCollector,
     );
     _callReportCollector?.start(pc);
