@@ -11,6 +11,10 @@ dependencies:
   flutter:
     sdk: flutter
 
+  # Must stay a regular dependency: release builds drop plugins that are
+  # only reachable through dev_dependencies (flutter_webrtc, telnyx_kmp).
+  telnyx_webrtc:
+    path: ./packages/telnyx_webrtc
   cupertino_icons: ^1.0.2
   firebase_messaging: ^15.2.5
   firebase_core: ^3.13.0
@@ -35,8 +39,6 @@ dev_dependencies:
   integration_test:
     sdk: flutter
   patrol: ^4.1.0
-  telnyx_webrtc:
-    path: ./packages/telnyx_webrtc
 
 flutter:
   uses-material-design: true

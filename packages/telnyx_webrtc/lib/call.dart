@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:telnyx_webrtc/model/audio_codec.dart';
@@ -25,6 +26,7 @@ import 'package:uuid/uuid.dart';
 import 'package:just_audio/just_audio.dart';
 
 import 'package:telnyx_webrtc/model/call_state.dart';
+import 'package:telnyx_webrtc/model/call_termination_reason.dart';
 import 'package:telnyx_webrtc/model/gateway_state.dart';
 import 'package:telnyx_webrtc/model/telnyx_message.dart';
 import 'package:telnyx_webrtc/model/errors/telnyx_error_codes.dart';
@@ -84,6 +86,26 @@ class CallHandler {
   /// @param state - The new CallState to transition to
   ///
   void changeState(CallState state) {
+    final reportingCall = call;
+    final reportingId = reportingCall?.callId;
+    if (reportingCall != null && reportingId != null) {
+      if (state == CallState.active &&
+          reportingCall.callReportV2Binding?.acceptingState == true)
+        reportingCall._v2Answered = true;
+      // DROPPED/RECONNECTING are recoverable states, not terminal ones: the
+      // call only ends when recovery gives up at the reconnection timeout.
+      if (state == CallState.done || state == CallState.error) {
+        reportingCall.callReportV2Binding?.state(state);
+        unawaited(reportingCall._finishV2(reportingId, state));
+      } else {
+        reportingCall.callReportV2Binding?.state(state);
+      }
+    }
+    if (state == CallState.dropped || state == CallState.reconnecting) {
+      reportingCall?._v2Recovering = true;
+    } else if (state == CallState.active) {
+      reportingCall?._v2Recovering = false;
+    }
     call?.callState = state;
     call?._syncRecoveryWithState(state);
     onCallStateChanged(state);
@@ -101,6 +123,149 @@ class CallHandler {
 /// The Call class which is used for call related methods such as hold/mute or
 /// creating invitations, declining calls, etc.
 class Call {
+  bool _v2Answered = false;
+  bool _v2Recovering = false;
+  bool _v2RecoveryExhausted = false;
+
+  /// E5: the call is ended by the SDK after a failed media setup (JS
+  /// `hangup({initiator: 'sdk:media-error'})`).
+  bool _v2MediaError = false;
+  String _v2EndReason = 'unknown';
+  CallTerminationReason? _v2TerminationReason;
+  Future<void>? _v2EndFuture;
+
+  /// Internal SDK fact: an actual signaling BYE was received for this call.
+  /// The optional [termination] cause/code lets the V2 `call_ended` fact
+  /// classify the end reason like the remote hangup cause (busy, no_answer,
+  /// rejected) instead of collapsing every remote end to `remote_hangup`.
+  void markRemoteHangupForReporting([CallTerminationReason? termination]) {
+    _v2EndReason = 'remote_hangup';
+    _v2TerminationReason = termination;
+  }
+
+  /// Internal SDK fact: recovery gave up on this call (the reconnection
+  /// timeout expired or reconnection is disabled after a network loss). The
+  /// V2 `call_ended` then classifies as `network_lost` with the
+  /// RECOVERY_ON_TIMER_EXPIRE cause and the `sdk:reconnection-timeout`
+  /// initiator, like the Android FIX4 capture.
+  void markRecoveryExhaustedForReporting() {
+    _v2RecoveryExhausted = true;
+  }
+
+  /// Internal SDK fact: per-call recovery gave up (the reconnect/reattach
+  /// fallback failed) and the call is torn down in the recoverable DROPPED
+  /// state, which no longer ends the V2 report on its own (B4). The report
+  /// ends here like the reconnection-timeout give-up: `network_lost` with the
+  /// RECOVERY_ON_TIMER_EXPIRE/102 cause and the `sdk:reconnection-timeout`
+  /// initiator.
+  void finishReportingAfterRecoveryGaveUp() {
+    final id = callId;
+    if (id == null) return;
+    _v2RecoveryExhausted = true;
+    unawaited(_finishV2(id, CallState.dropped));
+  }
+
+  /// Ends the call locally after a failed media setup (E5): the coded V2
+  /// `error` fact has already been emitted by the caller, so this only moves
+  /// the call to its terminal [CallState.error] state — which emits the V2
+  /// `call_ended` fact with end reason `failed` (answered false: the call
+  /// never reached signaling) — and cleans the local resources up so the call
+  /// does not dangle. Never sends a BYE: the invite was never accepted (or
+  /// never sent), so there is no session to end remotely.
+  void failLocallyForMediaSetupError() {
+    if (callState.isDone ||
+        callState.isDropped ||
+        callState == CallState.error) {
+      return;
+    }
+    try {
+      peerConnection?.closeSession();
+    } catch (_) {
+      /* A failing peer disposal must not block the teardown. */
+    }
+    stopAudio();
+    _v2MediaError = true;
+    callHandler.changeState(CallState.error);
+    callEnded();
+    if (callId != null) {
+      _txClient.calls.remove(callId!);
+      _txClient.onCallStateChangedToActive(callId);
+      _txClient.latencyTracker.cancelCallTracking(callId!);
+      _txClient.callManager.endCurrentAndUnholdLast(callId!);
+    }
+  }
+
+  Future<void> _finishV2(String id, CallState terminal) =>
+      _v2EndFuture ??= () async {
+        final binding = callReportV2Binding;
+        if (binding == null) return;
+        // The JS `destroy` state closes the call_state sequence before the
+        // terminal fact; it must precede the ending capture below.
+        if (!binding.destroy()) return;
+        if (!binding.beginEnd()) return;
+        final lastState = callState;
+        final timestamp = DateTime.now().toUtc().toIso8601String();
+        final durationMs = peerConnection?.existingCallDurationMs ?? 0;
+        final answered = _v2Answered;
+        // A recovering call (network loss mid-call) is not a terminal event:
+        // the call reports `network_lost` only when recovery gives up — or,
+        // like the JS SDK, when it ends while still recovering.
+        final exhausted = _v2RecoveryExhausted;
+        final recovering = _v2Recovering || terminal == CallState.dropped;
+        final reason = recovering || exhausted || terminal == CallState.dropped
+            ? 'network_lost'
+            : terminal == CallState.error
+                ? 'failed'
+                : _v2EndReason;
+        // E5: a media failure ends like JS `hangup({initiator:
+        // 'sdk:media-error'})` with the JS state-dependent default cause:
+        // USER_BUSY/17 before answer, NORMAL_CLEARING/16 after.
+        final mediaError = _v2MediaError && reason == 'failed';
+        final termination = exhausted
+            ? const CallTerminationReason(
+                cause: 'RECOVERY_ON_TIMER_EXPIRE',
+                causeCode: 102,
+              )
+            : mediaError
+                ? (answered
+                    ? const CallTerminationReason(
+                        cause: 'NORMAL_CLEARING',
+                        causeCode: 16,
+                      )
+                    : const CallTerminationReason(
+                        cause: 'USER_BUSY',
+                        causeCode: 17,
+                      ))
+                : _v2TerminationReason;
+        // JS-vocabulary hangup initiator: null means the SDK lost the session.
+        final initiator = switch (reason) {
+          // JS `hangup()` default initiator (BaseCall.hangup).
+          'local_hangup' => 'app:call.hangup',
+          'remote_hangup' => 'remote:telnyx_rtc.bye',
+          'failed' => mediaError ? 'sdk:media-error' : 'sdk:error',
+          _ => exhausted ? 'sdk:reconnection-timeout' : null,
+        };
+        try {
+          await peerConnection?.captureFinalV2Stats(id);
+        } catch (_) {
+          /* A failed final stats read must still release the native call. */
+        }
+        binding.ended(
+          reason: reason,
+          lastState: lastState,
+          lastStateWire: binding.lastNonTerminalWireStateName,
+          answered: answered,
+          durationMs: durationMs,
+          termination: termination,
+          initiator: initiator,
+          timestamp: timestamp,
+          extra: {
+            'final_stats': peerConnection?.v2FinalStatsAttempted ?? false,
+            'stats_failures': peerConnection?.v2StatsFailures ?? 0,
+          },
+        );
+      }();
+
   /// Creates a call instance.
   Call(
     this.txSocket,
@@ -171,7 +336,94 @@ class Call {
   final String ringToneFile;
 
   /// The unique identifier for the call, used to track the call session
-  String? callId;
+  bool reportingTrickleIce = false;
+  String? _callId;
+  CallReportV2Call? callReportV2Binding;
+
+  /// Call-start reporting facts for `call_started` (names only, never
+  /// values). Populated by the SDK at the point the call id is assigned:
+  /// the remote caller for inbound calls, or the local session identity for
+  /// outbound ones.
+  List<AudioCodec>? reportingPreferredCodecs;
+  Map<String, String> reportingCustomHeaders = {};
+  String? reportingCallerNumber;
+  String? reportingCallerName;
+  String? reportingDestinationNumber;
+  bool reportingMutedMicOnStart = false;
+  bool reportingDebug = false;
+
+  String? get callId => _callId;
+  set callId(String? value) {
+    if (value == _callId) return;
+    _callId = value;
+    if (value == null) return;
+    final outbound = sessionDestinationNumber.isNotEmpty;
+    String? startedNumber(String? value) =>
+        (value == null || value.isEmpty) ? null : value;
+    String? startedName(String? value) =>
+        (value == null || value.isEmpty) ? null : value;
+    final headers = (outbound ? customHeaders : reportingCustomHeaders).keys;
+    callReportV2Binding = _txClient.callReportV2Owner.beginCall(
+      value,
+      outbound: outbound,
+      trickleIce: reportingTrickleIce,
+      forceRelay: _txClient.getForceRelayCandidate(),
+      iceServersCount: _txClient.reportingIceServersCount,
+      customIceServers: _txClient.reportingCustomIceServers,
+      callerNumber: startedNumber(
+        outbound ? sessionCallerNumber : reportingCallerNumber,
+      ),
+      callerName: startedName(
+        outbound ? sessionCallerName : reportingCallerName,
+      ),
+      destinationNumber: startedNumber(
+        outbound ? sessionDestinationNumber : reportingDestinationNumber,
+      ),
+      preferredCodecs: reportingPreferredCodecs
+          ?.map((codec) => codec.mimeType)
+          .whereType<String>()
+          .where((name) => name.isNotEmpty)
+          .toList(),
+      customHeaderNames: headers.where((name) => name.isNotEmpty).toList(),
+      iceServers: _txClient.effectiveIceServers,
+      rawCallOptions: _v2RawCallOptions(outbound, headers),
+    );
+  }
+
+  /// The options object the app passed to `newInvite`/`acceptCall`, in the
+  /// JS/native camelCase vocabulary, exactly as received: only the keys the
+  /// app really set travel, and never credentials or tokens.
+  Map<String, Object?> _v2RawCallOptions(
+      bool outbound, Iterable<String> headers) {
+    final options = <String, Object?>{
+      if (sessionCallerName.isNotEmpty) 'callerName': sessionCallerName,
+      if (sessionCallerNumber.isNotEmpty) 'callerNumber': sessionCallerNumber,
+      if (outbound && sessionDestinationNumber.isNotEmpty)
+        'destinationNumber': sessionDestinationNumber,
+      if (sessionClientState.isNotEmpty) 'clientState': sessionClientState,
+      if (headers.isNotEmpty)
+        'customHeaders': [
+          for (final name in headers)
+            {
+              'name': name,
+              'value':
+                  (outbound ? customHeaders : reportingCustomHeaders)[name],
+            },
+        ],
+      'debug': reportingDebug,
+      if (outbound) 'mutedMicOnStart': reportingMutedMicOnStart,
+      'useTrickleIce': reportingTrickleIce,
+    };
+    final preferred = reportingPreferredCodecs
+        ?.map((codec) => codec.mimeType)
+        .whereType<String>()
+        .where((name) => name.isNotEmpty)
+        .toList();
+    if (preferred != null && preferred.isNotEmpty) {
+      options['preferredCodecs'] = preferred;
+    }
+    return options;
+  }
 
   /// The call ID of a previous (pre-restart) call that this call was recovered
   /// from, used to correlate a restored call with the one that was persisted in
@@ -226,6 +478,23 @@ class Call {
 
   /// Telnyx leg identifier received from signaling.
   String? telnyxLegId;
+
+  /// Reports this call's signaling identifiers to the V2 report once known
+  /// (never invented; the identifiers signaling actually provided).
+  void reportV2Identifiers() {
+    callReportV2Binding?.callIdentifiers(
+      telnyxLegId: telnyxLegId,
+      telnyxSessionId: telnyxSessionId,
+    );
+  }
+
+  /// Reports the SIP Call-ID observed on a received telnyx_rtc.bye. Only the
+  /// value the remote signaling actually sent travels (never invented); the
+  /// Verto call UUID is not a SIP Call-ID.
+  void reportV2SipCallIdFromBye(String? sipCallId) {
+    if (sipCallId == null || sipCallId.trim().isEmpty) return;
+    callReportV2Binding?.callIdentifiers(sipCallId: sipCallId);
+  }
 
   /// Authoritative signaling datacenter retained across ATTACH recovery.
   String? resolvedDatacenter;
@@ -288,7 +557,9 @@ class Call {
     } else {
       // Invalid params — SDP was required but missing.
       final err = ArgumentError.notNull('sdp');
-      GlobalLogger().e('Call :: onRemoteSessionReceived called with null SDP');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).e('Call :: onRemoteSessionReceived called with null SDP');
       _txClient.emitTelnyxError(
         createTelnyxError(
           TelnyxErrorCodes.invalidCallParameters,
@@ -358,7 +629,21 @@ class Call {
   /// - Uses `callHandler.changeState(CallState.done)` as the single source of truth
   /// - Ensures state transition callbacks are triggered
   /// - Maintains consistency with the rest of the SDK
-  void endCall() {
+  /// Ends the call and reports the end request at the SDK boundary. When a
+  /// decline was already reported for this gesture (rejected calls), set
+  /// [reportSdkCallAction] to false so the same request is observed once.
+  void endCall({bool reportSdkCallAction = true}) {
+    _v2EndReason = 'local_hangup';
+    if (reportSdkCallAction) {
+      _txClient.callReportV2Owner.pushObservation(
+        TelnyxV2Fact.callAction(
+          action: 'end',
+          observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+          interactionSource: TelnyxV2PushVocabulary.interactionSdkApi,
+        ),
+        call: callReportV2Binding,
+      );
+    }
     final uuid = const Uuid().v4();
     final byeDialogParams = ByeDialogParams(callId: callId);
 
@@ -382,6 +667,14 @@ class Call {
       _ => (CauseCode.NORMAL_CLEARING.value, CauseCode.NORMAL_CLEARING.name),
     };
 
+    // The report carries the cause the BYE sends, like the JS `hangup()`
+    // (NORMAL_CLEARING/16 after answer, USER_BUSY/17 when rejecting) and
+    // native #903. A cause the SDK already recorded (remote BYE) is kept.
+    _v2TerminationReason ??= CallTerminationReason(
+      cause: causeName,
+      causeCode: causeCode,
+    );
+
     final byeParams = SendByeParams(
       cause: causeName,
       causeCode: causeCode,
@@ -401,30 +694,33 @@ class Call {
     if (_txClient.gatewayState != GatewayState.reged &&
         _txClient.gatewayState != GatewayState.idle &&
         _txClient.gatewayState != GatewayState.attached) {
-      GlobalLogger().d(
-        'Session end gateway not registered ${_txClient.gatewayState}',
-      );
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).d('Session end gateway not registered ${_txClient.gatewayState}');
       return;
     } else {
-      GlobalLogger().d('Session end peer connection null');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).d('Session end peer connection null');
     }
 
     try {
       txSocket.send(jsonByeMessage);
     } catch (e) {
-      GlobalLogger().e('Call :: Failed to send BYE message: $e');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).e('Call :: Failed to send BYE message: $e');
       _txClient.emitTelnyxError(
-        createTelnyxError(
-          TelnyxErrorCodes.byeSendFailed,
-          originalError: e,
-        ),
+        createTelnyxError(TelnyxErrorCodes.byeSendFailed, originalError: e),
         callId: callId,
       );
     }
     if (peerConnection != null) {
       peerConnection?.closeSession();
     } else {
-      GlobalLogger().d('Session end peer connection null');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).d('Session end peer connection null');
     }
     stopAudio();
     callHandler.changeState(CallState.done);
@@ -487,7 +783,9 @@ class Call {
         telnyxLegId: telnyxLegId,
       )
           .catchError((error) {
-        GlobalLogger().e('Failed to post call report: $error');
+        GlobalLogger(
+          onReport: _txClient.callReportV2Owner.consoleLog,
+        ).e('Failed to post call report: $error');
       }),
     );
   }
@@ -528,12 +826,11 @@ class Call {
     try {
       txSocket.send(jsonDtmfMessage);
     } catch (e) {
-      GlobalLogger().e('Call :: Failed to send DTMF: $e');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).e('Call :: Failed to send DTMF: $e');
       _txClient.emitTelnyxError(
-        createTelnyxError(
-          TelnyxErrorCodes.unexpectedError,
-          originalError: e,
-        ),
+        createTelnyxError(TelnyxErrorCodes.unexpectedError, originalError: e),
         callId: callId,
       );
     }
@@ -555,7 +852,9 @@ class Call {
   void enableSpeakerPhone(bool enable) {
     peerConnection?.enableSpeakerPhone(enable);
     speakerPhone = enable;
-    GlobalLogger().d('Speakerphone ${enable ? 'enabled' : 'disabled'}');
+    GlobalLogger(
+      onReport: _txClient.callReportV2Owner.consoleLog,
+    ).d('Speakerphone ${enable ? 'enabled' : 'disabled'}');
   }
 
   /// Either places the call on hold, or unholds the call based on the current
@@ -573,12 +872,11 @@ class Call {
         onHold = false;
         callHandler.changeState(CallState.active);
       } catch (e) {
-        GlobalLogger().e('Call :: Failed to send unhold modifier: $e');
+        GlobalLogger(
+          onReport: _txClient.callReportV2Owner.consoleLog,
+        ).e('Call :: Failed to send unhold modifier: $e');
         _txClient.emitTelnyxError(
-          createTelnyxError(
-            TelnyxErrorCodes.holdFailed,
-            originalError: e,
-          ),
+          createTelnyxError(TelnyxErrorCodes.holdFailed, originalError: e),
           callId: callId,
         );
       }
@@ -588,12 +886,11 @@ class Call {
         onHold = true;
         callHandler.changeState(CallState.held);
       } catch (e) {
-        GlobalLogger().e('Call :: Failed to send hold modifier: $e');
+        GlobalLogger(
+          onReport: _txClient.callReportV2Owner.consoleLog,
+        ).e('Call :: Failed to send hold modifier: $e');
         _txClient.emitTelnyxError(
-          createTelnyxError(
-            TelnyxErrorCodes.holdFailed,
-            originalError: e,
-          ),
+          createTelnyxError(TelnyxErrorCodes.holdFailed, originalError: e),
           callId: callId,
         );
       }
@@ -760,12 +1057,11 @@ class Call {
     try {
       txSocket.send(jsonModifyMessage);
     } catch (e) {
-      GlobalLogger().e('Call :: Failed to send hold/unhold modifier: $e');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).e('Call :: Failed to send hold/unhold modifier: $e');
       _txClient.emitTelnyxError(
-        createTelnyxError(
-          TelnyxErrorCodes.holdFailed,
-          originalError: e,
-        ),
+        createTelnyxError(TelnyxErrorCodes.holdFailed, originalError: e),
         callId: callId,
       );
       rethrow;
@@ -873,12 +1169,11 @@ class Call {
     try {
       txSocket.send(jsonConversationMessage);
     } catch (e) {
-      GlobalLogger().e('Call :: Failed to send conversation message: $e');
+      GlobalLogger(
+        onReport: _txClient.callReportV2Owner.consoleLog,
+      ).e('Call :: Failed to send conversation message: $e');
       _txClient.emitTelnyxError(
-        createTelnyxError(
-          TelnyxErrorCodes.unexpectedError,
-          originalError: e,
-        ),
+        createTelnyxError(TelnyxErrorCodes.unexpectedError, originalError: e),
         callId: callId,
       );
     }

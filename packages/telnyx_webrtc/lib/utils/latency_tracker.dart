@@ -10,6 +10,10 @@ import 'package:telnyx_webrtc/utils/logging/global_logger.dart';
 /// - Inbound call latency: Time from acceptCall() to first RTP packet
 /// - Outbound call latency: Time from newInvite() to first RTP packet
 class LatencyTracker {
+  /// Instance-scoped typed host measurements for the shared reporting owner.
+  void Function(String callId, String milestone, int elapsedMs)?
+      onCallMilestone;
+
   // Milestone names for registration
   static const String milestoneLoginInitiated = 'login_initiated';
   static const String milestoneSocketConnected = 'socket_connected';
@@ -56,6 +60,7 @@ class LatencyTracker {
 
   // Peer connection milestones
   static const String milestonePeerConnected = 'peer_connected';
+  static const String milestonePeerConnecting = 'peer_connecting';
   static const String milestoneFirstRtpSent = 'first_rtp_sent';
   static const String milestoneFirstRtpReceived = 'first_rtp_received';
   static const String milestoneMediaActive = 'media_active';
@@ -71,6 +76,10 @@ class LatencyTracker {
 
   // ===== Per-Call Tracking =====
   final Map<String, _CallTrackingState> _callTrackers = {};
+
+  /// Call start times of completed calls, retained so direct V2 binding
+  /// marks keep the LatencyTracker call-start origin.
+  final Map<String, int> _completedCallStarts = {};
 
   // ===== Listeners =====
   LatencyMetricsCallback? _latencyMetricsListener;
@@ -155,6 +164,9 @@ class LatencyTracker {
     if (state == null) return;
     final elapsed = DateTime.now().millisecondsSinceEpoch - state.startTime;
     state.milestones[milestone] = elapsed;
+    try {
+      onCallMilestone?.call(callId, milestone, elapsed);
+    } catch (_) {}
   }
 
   /// Marks when the first RTP packet is sent or received.
@@ -162,6 +174,20 @@ class LatencyTracker {
     final milestone =
         isSent ? milestoneFirstRtpSent : milestoneFirstRtpReceived;
     markCallMilestone(callId, milestone);
+  }
+
+  /// Milliseconds elapsed since the call's tracking started, or null when the
+  /// call was never tracked. Call start times of already-completed calls stay
+  /// observable so marks recorded directly on the V2 report binding after
+  /// [completeCallTracking] keep the same call-start origin.
+  int? elapsedSinceCallStart(String callId) {
+    final state = _callTrackers[callId];
+    if (state != null) {
+      return DateTime.now().millisecondsSinceEpoch - state.startTime;
+    }
+    final completedStart = _completedCallStarts[callId];
+    if (completedStart == null) return null;
+    return DateTime.now().millisecondsSinceEpoch - completedStart;
   }
 
   /// Marks when an inbound call invite is received.
@@ -254,6 +280,13 @@ class LatencyTracker {
     GlobalLogger().i('Call $callId completed in ${totalTime}ms');
     GlobalLogger().d(metrics.toString());
 
+    // Retain the call's start time so direct V2 binding marks recorded after
+    // completion keep the LatencyTracker call-start origin.
+    while (_completedCallStarts.length >= 32) {
+      _completedCallStarts.remove(_completedCallStarts.keys.first);
+    }
+    _completedCallStarts[callId] = state.startTime;
+
     // Clean up
     _callTrackers.remove(callId);
     return timingsLogs;
@@ -307,6 +340,7 @@ class LatencyTracker {
     _registrationMilestones.clear();
     _isTrackingRegistration = false;
     _callTrackers.clear();
+    _completedCallStarts.clear();
   }
 
   // ===== CallTimings Log Generation =====

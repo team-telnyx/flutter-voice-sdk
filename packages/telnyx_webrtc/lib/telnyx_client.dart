@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:telnyx_kmp/telnyx_kmp.dart';
 import 'package:telnyx_webrtc/config.dart';
 import 'package:telnyx_webrtc/model/call_termination_reason.dart';
 import 'package:telnyx_webrtc/model/connection_status.dart';
@@ -34,6 +36,8 @@ import 'package:telnyx_webrtc/utils/logging/log_collector.dart';
 import 'package:telnyx_webrtc/utils/logging/log_level.dart';
 import 'package:telnyx_webrtc/utils/logging/log_redactor.dart';
 import 'package:telnyx_webrtc/utils/preference_storage.dart';
+import 'package:telnyx_webrtc/services/incoming_push_id_store.dart';
+import 'package:telnyx_webrtc/services/pending_push_receipt.dart';
 import 'package:telnyx_webrtc/utils/version_utils.dart';
 import 'package:telnyx_webrtc/utils/websocket_utils.dart';
 import 'package:uuid/uuid.dart';
@@ -67,6 +71,8 @@ import 'package:telnyx_webrtc/src/recovery/recovery_signaling.dart';
 import 'package:telnyx_webrtc/services/reconnect_token_store.dart';
 import 'package:telnyx_webrtc/services/request_timeout_tracker.dart';
 import 'package:telnyx_webrtc/services/signaling_health_monitor.dart';
+import 'package:telnyx_webrtc/utils/v2_session_timeline.dart';
+import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 
 /// Callback for when the socket receives a message
 typedef OnSocketMessageReceived = void Function(TelnyxMessage message);
@@ -96,8 +102,7 @@ typedef OnConnectionStateChanged = void Function(ConnectionStatus status);
 
 /// Callback for when connection metrics are updated
 typedef OnConnectionMetricsUpdate = void Function(
-  SocketConnectionMetrics metrics,
-);
+    SocketConnectionMetrics metrics);
 
 /// Provides connectivity change events for [TelnyxClient].
 typedef ConnectivityChangesProvider = Stream<List<ConnectivityResult>>
@@ -141,6 +146,68 @@ UserVariables _pushUserVariables({
     mobileSdkName: mobileSdkName,
     mobileSdkVersion: mobileSdkVersion,
   );
+}
+
+/// How a host-app delivery callback handed a push payload to the SDK. Only
+/// these two observation sources may report a `received` stage; everything
+/// the SDK forwards itself is reported as `processing_started`.
+enum PushObservationSource {
+  /// A PushKit/CallKit-delivered payload (iOS VoIP push).
+  osCallback,
+
+  /// An FCM-delivered payload (Android `onMessage` or background handler).
+  fcmCallback,
+}
+
+/// Outcome of taking the pending receipts recorded for one call id: `empty`
+/// marks an attempt that found no receipt yet, `consumed` marks receipts that
+/// were adopted and replayed.
+enum _PushReceiptTake { empty, consumed }
+
+/// One observed push delivery: one `telnyx_telemetry_push_id` carried through
+/// every SDK observation of that delivery, from payload processing through the
+/// resulting call correlation. Fields the SDK never observed stay null and are
+/// omitted from the reported payloads.
+class _PushDelivery {
+  _PushDelivery({
+    required this.pushId,
+    this.voiceSdkId,
+    this.callId,
+    this.provider,
+    this.channel,
+    this.messageKind,
+  }) : attemptId = const Uuid().v4();
+
+  /// Stable per-delivery correlation id shared by every observation.
+  final String pushId;
+  final String? voiceSdkId;
+  final String? callId;
+  final String? provider;
+
+  /// Push delivery channel as the platform exposes it (`fcm_data` on
+  /// Android, `apns_voip` on iOS) when it is known.
+  final String? channel;
+
+  /// What the SDK believes the push is about when it processes it as a call.
+  final String? messageKind;
+
+  /// Identity pairing `push_attachment.started` with its `result`.
+  final String attemptId;
+
+  DateTime? processingStartedAt;
+  DateTime? attachmentStartedAt;
+  bool processingResulted = false;
+  bool attachmentResulted = false;
+
+  /// One complete correlation context for this delivery. Every observation
+  /// that carries a push context must carry all of its fields: `push_id`,
+  /// `provider`, `channel` and `message_kind`.
+  TelnyxV2PushContext get context => TelnyxV2PushContext(
+        pushId: pushId,
+        provider: provider,
+        channel: channel,
+        messageKind: messageKind,
+      );
 }
 
 /// Represents the main entry point for interacting with the Telnyx RTC SDK.
@@ -208,13 +275,49 @@ class TelnyxClient {
 
   // Stores the last known connectivity result to detect actual changes.
   List<ConnectivityResult>? _previousConnectivityResult;
+
+  /// Last (type, online) pair reported to the V2 Call Report, so identical
+  /// connectivity results are not re-recorded (B2: the offline transition —
+  /// online -> offline/none — and its recovery are each emitted once).
+  (String, bool)? _previousNetworkFact;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   final ConnectivityChangesProvider _connectivityChanges;
+
+  /// Live connectivity check used to classify socket closes as network-driven
+  /// (E4); replaceable for tests.
+  Future<List<ConnectivityResult>> Function() _connectivityCheck;
   final Set<Timer> _delayedConnectionTimers = <Timer>{};
+
+  /// Set by an abrupt socket close; the next socket open cycles the native
+  /// telemetry transport so records queued while it was dead are flushed (E4).
+  bool _telemetryRefreshOnOpen = false;
   int _connectionGeneration = 0;
+  String? _v2ServerSessionId;
 
   // Map to track reconnection timers for each call
   final Map<String?, Timer> _reconnectionTimers = {};
+
+  /// Gap #2 offline recovery loop: while offline with a recovering call the
+  /// socket is retried like the JS reconnect (each failure is a V2
+  /// `socket_failed`), until the network is back or the call gives up.
+  bool _offlineRetryActive = false;
+  int _offlineRetryAttempts = 0;
+  Timer? _offlineRetryTimer;
+
+  /// Delay before offline reconnect attempt `attempt` (1-based); defaults
+  /// to the JS backoff with random jitter. Replaceable for tests.
+  @visibleForTesting
+  Duration Function(int attempt) offlineReconnectDelayFor =
+      (attempt) => offlineReconnectDelay(attempt, math.Random().nextDouble());
+
+  /// JS `BaseSession.reconnectDelay`: `min(1000 * 2^(attempt-1), 30000)` ms
+  /// plus `floor(delay * 0.25 * (jitter * 2 - 1))` (±25 %), [jitter] in
+  /// [0, 1).
+  static Duration offlineReconnectDelay(int attempt, double jitter) {
+    final base = math.min(1000 * math.pow(2, attempt - 1), 30000).toInt();
+    final offset = (base * 0.25 * (jitter * 2 - 1)).floor();
+    return Duration(milliseconds: base + offset);
+  }
 
   // Current widget settings from AI conversation
   WidgetSettings? _currentWidgetSettings;
@@ -224,37 +327,82 @@ class TelnyxClient {
   final Map<String, StringBuffer> _assistantResponseBuffers = {};
 
   /// Default constructor for the TelnyxClient
-  TelnyxClient({ConnectivityChangesProvider? connectivityChanges})
-      : _connectivityChanges = connectivityChanges ??
-            (() => Connectivity().onConnectivityChanged) {
+  TelnyxClient({
+    ConnectivityChangesProvider? connectivityChanges,
+    Future<List<ConnectivityResult>> Function()? connectivityCheck,
+    CallReportV2Options callReportV2 = const CallReportV2Options(),
+  })  : _connectivityChanges =
+            connectivityChanges ?? (() => Connectivity().onConnectivityChanged),
+        _connectivityCheck =
+            connectivityCheck ?? Connectivity().checkConnectivity {
+    // E4: the socket close handler probes connectivity to classify an
+    // unannounced socket close as `closed_by network` in the V2 Call Report.
+    txSocket.networkLostProbe = _isNetworkLostNow;
+    _wireSocketFailureReporting();
+    callReportV2Owner = CallReportV2Owner(
+      VersionUtils.getSDKVersion(),
+      callReportV2,
+      signalingHost: txSocket.hostAddress,
+    );
+    latencyTracker.onCallMilestone = (id, milestone, elapsedMs) {
+      final field = const {
+        'answer_initiated': 'answer_called_ms',
+        'peer_connection_created': 'peer_created_ms',
+        'media_devices_acquired': 'media_devices_acquired_ms',
+        'peer_setup_complete': 'peer_setup_complete_ms',
+        'sdp_negotiation_started': 'sdp_negotiation_started_ms',
+        'local_sdp_created': 'sdp_local_created_ms',
+        'local_sdp_set': 'local_description_applied_ms',
+        'invite_sent': 'sdp_sent_ms',
+        'answer_sent': 'sdp_sent_ms',
+        'ice_gathering_started': 'ice_gathering_started_ms',
+        'first_ice_candidate': 'first_ice_candidate_ms',
+        'first_srflx_relay_candidate': 'first_srflx_or_relay_candidate_ms',
+        'ice_gathering_complete': 'all_ice_candidates_gathered_ms',
+        'remote_side_ringing': 'remote_ringing_ms',
+        'call_answered_by_remote': 'remote_answered_ms',
+        'remote_sdp_set': 'remote_description_applied_ms',
+        'call_active': 'call_active_ms',
+        'ice_checking': 'ice_checking_ms',
+        'peer_connecting': 'peer_connecting_ms',
+        'ice_connected': 'ice_connected_ms',
+        'dtls_connected': 'dtls_connected_ms',
+        'first_rtp_received': 'first_packet_received_ms',
+      }[milestone];
+      if (field != null)
+        calls[id]?.callReportV2Binding?.timing(field, elapsedMs);
+    };
     onSocketMessageReceived = (TelnyxMessage message) {
       switch (message.socketMethod) {
         case SocketMethod.invite:
           {
-            GlobalLogger().i(
+            GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
               'TelnyxClient :: onSocketMessageReceived  Override this on client side: ${message.message}',
             );
             break;
           }
         case SocketMethod.bye:
           {
-            GlobalLogger().i(
+            GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
               'TelnyxClient :: onSocketMessageReceived  Override this on client side: ${message.message}',
             );
             break;
           }
         default:
-          GlobalLogger().i(
+          GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
             'TelnyxClient :: onSocketMessageReceived  Override this on client side: ${message.message}',
           );
       }
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient :: onSocketMessageReceived  Override this on client side: ${message.message}',
       );
     };
 
     _checkReconnection();
   }
+
+  /// Native reporting owner. It is independent of signaling and keeps V1 reports active.
+  late final CallReportV2Owner callReportV2Owner;
 
   /// The latency tracker instance for this client.
   /// Access via `telnyxClient.latencyTracker` to read metrics or set a listener.
@@ -305,6 +453,28 @@ class TelnyxClient {
   /// Override value for push answer timeout (used when set via handlePushNotification)
   int? _pushAnswerTimeoutOverride;
 
+  /// Per-delivery native-push telemetry state, keyed like the owner's push
+  /// registry (`v:<voice_sdk_id>` first, then `c:<call_id>`).
+  final Map<String, _PushDelivery> _pushDeliveries = {};
+  String? _pushRegistrationAnnounced;
+  _PushDelivery? _activePushAttachment;
+
+  /// Pending background receipts already taken per call id (`empty` marks an
+  /// attempt that found nothing, `consumed` a receipt that was replayed), so
+  /// the first report of a call adopts the background isolate's push id once.
+  final Map<String, _PushReceiptTake> _takenPushReceipts = {};
+
+  /// Push ids whose background receipts were already replayed by this client,
+  /// so a delivery observation set is never submitted twice even when the
+  /// store hands the same receipt back (a cross-isolate write racing a
+  /// consume, or a concurrent take interleaving with a consume). Keyed by
+  /// push id and message kind, so an incoming delivery and its missed-call
+  /// removal replay separately. FIFO-capped.
+  final Set<String> _replayedPushIds = {};
+
+  /// Whether a pending-receipt replay is running; the flush is not reentrant.
+  bool _flushingPendingReceipts = false;
+
   /// Gets the timeout duration for pending answer from push notification
   /// Precedence: handlePushNotification override → Config value → Default (10 seconds)
   Duration get _pushAnswerTimeoutDuration {
@@ -314,6 +484,614 @@ class TelnyxClient {
         Constants.pushAnswerTimeout;
     return Duration(milliseconds: timeoutMs);
   }
+
+  /// Push provider as the platform exposes it, when it is known. `fcm` on
+  /// Android, `apns` on iOS; unknown platforms report no provider.
+  String? get _pushProviderName {
+    if (kIsWeb) return null;
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.android:
+        return 'fcm';
+      case TargetPlatform.iOS:
+        return 'apns';
+      default:
+        return null;
+    }
+  }
+
+  /// Push delivery channel as the platform exposes it: `fcm_data` on
+  /// Android, `apns_voip` on iOS (the VoIP push channel); unknown platforms
+  /// report no channel.
+  String? get _pushChannelName {
+    switch (_pushProviderName) {
+      case 'fcm':
+        return TelnyxV2PushVocabulary.channelFcmData;
+      case 'apns':
+        return TelnyxV2PushVocabulary.channelApnsVoip;
+      default:
+        return null;
+    }
+  }
+
+  String? _pushDeliveryKey(String? voiceSdkId, String? callId) {
+    if (voiceSdkId != null && voiceSdkId.trim().isNotEmpty) {
+      return 'v:$voiceSdkId';
+    }
+    if (callId != null && callId.trim().isNotEmpty) {
+      return 'c:$callId';
+    }
+    return null;
+  }
+
+  /// True when a push delivery's metadata either matches the observed
+  /// signaling call id, or never carried one to compare. A metadata call id
+  /// that disagrees with the actual signaling invite is a real, observable
+  /// correlation failure.
+  bool pushMetaDataMatchesCall(PushMetaData metadata, String? callId) {
+    final pushed = metadata.callId;
+    if (pushed == null || pushed.isEmpty) return true;
+    return callId == pushed;
+  }
+
+  _PushDelivery? _deliveryFor({
+    String? voiceSdkId,
+    String? callId,
+    String? messageKind,
+  }) {
+    final key = _pushDeliveryKey(voiceSdkId, callId);
+    if (key == null) return null;
+    final existing = _pushDeliveries[key];
+    if (existing != null) {
+      _registerDeliveryCall(existing);
+      return existing;
+    }
+    final pushId = callReportV2Owner.pushIdFor(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+    );
+    if (pushId == null) return null;
+    while (_pushDeliveries.length >= 32) {
+      _pushDeliveries.remove(_pushDeliveries.keys.first);
+    }
+    final delivery = _pushDeliveries[key] = _PushDelivery(
+      pushId: pushId,
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      provider: _pushProviderName,
+      channel: _pushChannelName,
+      messageKind: messageKind,
+    );
+    if (messageKind == TelnyxV2PushVocabulary.messageKindIncomingCall) {
+      // The incoming delivery's push id is the correlation target for any
+      // later missed/answered-elsewhere cleanup push of this call, so it is
+      // persisted durably at mint time too (the push id may be one adopted
+      // from a background receipt — writing again is idempotent).
+      unawaited(
+        IncomingPushIdStore.recordIncomingPushId(
+          callId: callId,
+          pushId: pushId,
+        ),
+      );
+    }
+    _registerDeliveryCall(delivery);
+    return delivery;
+  }
+
+  /// Secondary index from the observed signaling call id back to its
+  /// delivery, so SDK boundaries reached after the push handoff (attach,
+  /// accept, end) still correlate.
+  final Map<String, _PushDelivery> _deliveriesByCall = {};
+
+  void _registerDeliveryCall(_PushDelivery delivery) {
+    final callId = delivery.callId;
+    if (callId == null || callId.isEmpty) return;
+    if (identical(_deliveriesByCall[callId], delivery)) return;
+    while (_deliveriesByCall.length >= 32) {
+      _deliveriesByCall.remove(_deliveriesByCall.keys.first);
+    }
+    _deliveriesByCall[callId] = delivery;
+  }
+
+  /// Looks up an already-tracked delivery without creating one. Call-driven
+  /// SDK boundaries that may be unrelated to any push (accept, reject, end)
+  /// never invent a push correlation; when the call belongs to a delivery,
+  /// its correlation id is reused.
+  _PushDelivery? _pushDeliveryOrNull({String? voiceSdkId, String? callId}) {
+    if (callId != null && callId.trim().isNotEmpty) {
+      final byCall = _deliveriesByCall[callId];
+      if (byCall != null) return byCall;
+    }
+    final key = _pushDeliveryKey(voiceSdkId, callId);
+    if (key == null) return null;
+    return _pushDeliveries[key];
+  }
+
+  /// Observes an answer, decline or end requested at the SDK API boundary for
+  /// [callId], correlated to a push delivery only when one is actually
+  /// tracked for the call. The result is the normal call_state and call_ended
+  /// events; there is no second state machine.
+  void _observeSdkCallAction(
+    String action, {
+    String? callId,
+    PushMetaData? metadata,
+  }) {
+    final delivery = metadata != null
+        ? _deliveryFor(
+            voiceSdkId: metadata.voiceSdkId,
+            callId: metadata.callId ?? callId,
+            messageKind: TelnyxV2PushVocabulary.messageKindIncomingCall,
+          )
+        : _pushDeliveryOrNull(
+            voiceSdkId: _pushMetaData?.voiceSdkId,
+            callId: callId,
+          );
+    if (delivery == null) {
+      _submitPushObservation(
+        TelnyxV2Fact.callAction(
+          action: action,
+          observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+          interactionSource: TelnyxV2PushVocabulary.interactionSdkApi,
+        ),
+        callId: callId,
+      );
+      return;
+    }
+    _submitPushObservation(
+      TelnyxV2Fact.callAction(
+        action: action,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        push: delivery.context,
+        interactionSource: TelnyxV2PushVocabulary.interactionSdkApi,
+      ),
+      callId: delivery.callId,
+    );
+  }
+
+  /// Submits one typed push observation, attributing it to [callId]'s live
+  /// call lease when that call is currently known to this client.
+  void _submitPushObservation(TelnyxV2Fact fact, {String? callId}) {
+    callReportV2Owner.pushObservation(
+      fact,
+      call: callId == null ? null : calls[callId]?.callReportV2Binding,
+    );
+  }
+
+  /// Marks one receipt as replayed for this client, or returns false when its
+  /// delivery was already replayed here: a receipt is replayed exactly once
+  /// per push id and message kind, whatever brought it back.
+  bool _replayableReceipt(PendingPushReceipt receipt) {
+    final key = '${receipt.pushId}|${receipt.messageKind}';
+    if (_replayedPushIds.length >= 64) {
+      _replayedPushIds.remove(_replayedPushIds.first);
+    }
+    return _replayedPushIds.add(key);
+  }
+
+  /// Consumes the pending background receipts recorded for [callId] so the
+  /// delivery correlated to that call carries the push id minted by the FCM
+  /// background isolate, and replays the receipts' observations with their
+  /// original timestamps. Returns true when a receipt was consumed.
+  ///
+  /// Report hooks call this before they resolve their push context, so the
+  /// first observation reported for a call adopts the background receipt's
+  /// push id for everything that follows it. The take deletes each entry
+  /// before its observations are submitted, and every receipt is replayed at
+  /// most once per client: a receipt whose delivery was already replayed
+  /// here is not replayed again, whatever brought it back (a concurrent take,
+  /// or a background-isolate write landing after a consume).
+  Future<bool> _consumePendingPushReceiptsForCall({
+    required String? callId,
+    String? voiceSdkId,
+    PushMetaData? metadata,
+  }) async {
+    if (callId == null || callId.isEmpty) return false;
+    if (_takenPushReceipts[callId] == _PushReceiptTake.consumed) return false;
+    if (_takenPushReceipts.length >= 32) {
+      _takenPushReceipts.remove(_takenPushReceipts.keys.first);
+    }
+    _takenPushReceipts[callId] = _PushReceiptTake.empty;
+    List<PendingPushReceipt> receipts;
+    try {
+      receipts = await PendingPushReceiptStore.takeForCall(callId);
+    } catch (_) {
+      // A store failure (no platform binding in a test, for instance) must
+      // never break push handling; the delivery is minted without a replay.
+      return false;
+    }
+    if (receipts.isEmpty) return false;
+    _takenPushReceipts[callId] = _PushReceiptTake.consumed;
+    for (final receipt in receipts) {
+      _adoptReceiptPushId(receipt, metadata: metadata);
+    }
+    final delivery = _deliveryFor(
+      voiceSdkId: metadata?.voiceSdkId ?? receipts.first.voiceSdkId,
+      callId: callId,
+      messageKind: TelnyxV2PushVocabulary.messageKindIncomingCall,
+    );
+    if (delivery == null) return false;
+    final incomingPushId = await _incomingPushIdForCleanupReceipts(
+      callId,
+      receipts,
+    );
+    for (final receipt in receipts) {
+      if (_replayableReceipt(receipt)) {
+        _replayPendingPushReceipt(
+          receipt,
+          delivery,
+          incomingPushId: incomingPushId,
+        );
+      }
+    }
+    return true;
+  }
+
+  /// The incoming push id a cleanup receipt's replay must correlate to, or
+  /// null when the call has no cleanup receipts or no recorded mapping.
+  Future<String?> _incomingPushIdForCleanupReceipts(
+    String? callId,
+    List<PendingPushReceipt> receipts,
+  ) async {
+    if (callId == null || callId.isEmpty) return null;
+    final isCleanup = receipts.any(
+      (receipt) =>
+          receipt.messageKind == TelnyxV2PushVocabulary.messageKindMissedCall ||
+          receipt.messageKind ==
+              TelnyxV2PushVocabulary.messageKindAnsweredElsewhere,
+    );
+    if (!isCleanup) return null;
+    try {
+      return await IncomingPushIdStore.incomingPushIdForCall(callId);
+    } catch (_) {
+      // A store failure must never break push handling; the replay simply
+      // carries no correlated incoming push id.
+      return null;
+    }
+  }
+
+  /// The extra a cleanup receipt's replay carries: the correlated incoming
+  /// delivery's push id, omitted when the receipt was recorded under the
+  /// incoming delivery's own id.
+  Map<String, Object?>? _cleanupReceiptExtra(
+    PendingPushReceipt receipt,
+    String? incomingPushId,
+  ) {
+    if (incomingPushId == null || incomingPushId.isEmpty) return null;
+    if (receipt.messageKind != TelnyxV2PushVocabulary.messageKindMissedCall &&
+        receipt.messageKind !=
+            TelnyxV2PushVocabulary.messageKindAnsweredElsewhere) {
+      return null;
+    }
+    if (receipt.pushId == incomingPushId) return null;
+    return <String, Object?>{extraIncomingPushIdKey: incomingPushId};
+  }
+
+  /// Adopts one background receipt's push id for the delivery correlation
+  /// keys. With the push [metadata] at hand the receipt keys are adopted
+  /// first, falling back to the metadata keys when they disagree; without it
+  /// the receipt is the only identity source, so every key a later report can
+  /// resolve through gets the same id.
+  void _adoptReceiptPushId(
+    PendingPushReceipt receipt, {
+    PushMetaData? metadata,
+  }) {
+    if (receipt.messageKind == TelnyxV2PushVocabulary.messageKindIncomingCall) {
+      // The incoming receipt's push id is persisted for its call so a later
+      // missed/answered-elsewhere cleanup delivery can correlate to it, even
+      // when the receipt itself is consumed before any call handling runs.
+      unawaited(
+        IncomingPushIdStore.recordIncomingPushId(
+          callId: receipt.callId ?? metadata?.callId,
+          pushId: receipt.pushId,
+        ),
+      );
+    }
+    if (metadata != null) {
+      callReportV2Owner.adoptPushId(
+        pushId: receipt.pushId,
+        voiceSdkId: receipt.voiceSdkId ?? metadata.voiceSdkId,
+        callId: receipt.callId ?? metadata.callId,
+      );
+      final sameIdentity = receipt.voiceSdkId == metadata.voiceSdkId &&
+          receipt.callId == metadata.callId;
+      if (!sameIdentity) {
+        callReportV2Owner.adoptPushId(
+          pushId: receipt.pushId,
+          voiceSdkId: metadata.voiceSdkId,
+          callId: metadata.callId,
+        );
+      }
+      return;
+    }
+    callReportV2Owner.adoptPushId(
+      pushId: receipt.pushId,
+      voiceSdkId: receipt.voiceSdkId,
+      callId: receipt.callId,
+    );
+    callReportV2Owner.adoptPushId(
+      pushId: receipt.pushId,
+      callId: receipt.callId,
+    );
+    if (receipt.voiceSdkId != null) {
+      callReportV2Owner.adoptPushId(
+        pushId: receipt.pushId,
+        voiceSdkId: receipt.voiceSdkId,
+      );
+    }
+  }
+
+  /// Observes the SDK-forwarded push payload handoff. The payload arrived
+  /// through a host callback; the SDK can only observe the handoff itself, so
+  /// this is `processing_started` under `sdk_entry`, never a fabricated
+  /// `received` stage.
+  ///
+  /// A pending background receipt (recorded by the FCM background isolate) is
+  /// consumed first: its push id is adopted for the delivery and the recorded
+  /// `received` / notification-presentation observations are replayed with
+  /// their original timestamps, so one background delivery is reported exactly
+  /// once with one correlation id end to end.
+  Future<void> _observePushProcessingStarted(PushMetaData metadata) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: metadata.callId,
+      voiceSdkId: metadata.voiceSdkId,
+      metadata: metadata,
+    );
+    final delivery = _deliveryFor(
+      voiceSdkId: metadata.voiceSdkId,
+      callId: metadata.callId,
+      messageKind: TelnyxV2PushVocabulary.messageKindIncomingCall,
+    );
+    if (delivery == null) return;
+    if (delivery.processingStartedAt != null) return;
+    delivery.processingStartedAt = DateTime.now().toUtc();
+    _submitPushObservation(
+      TelnyxV2Fact.pushNotification(
+        stage: TelnyxV2PushVocabulary.stageProcessingStarted,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        push: delivery.context,
+      ),
+    );
+  }
+
+  /// Replays one consumed background receipt with its original timestamps:
+  /// the `received` FCM-callback observation, the notification presentation
+  /// request/result for an incoming call, or the missed-call removal request.
+  /// Each fact carries the receipt's own recorded delivery context.
+  void _replayPendingPushReceipt(
+    PendingPushReceipt receipt,
+    _PushDelivery delivery, {
+    String? incomingPushId,
+  }) {
+    final context = TelnyxV2PushContext(
+      pushId: receipt.pushId,
+      provider: receipt.provider,
+      channel: receipt.channel,
+      messageKind: receipt.messageKind,
+    );
+    final extra = _cleanupReceiptExtra(receipt, incomingPushId);
+    final receivedAt = receipt.receivedAtIso;
+    if (receivedAt != null) {
+      _submitPushObservation(
+        TelnyxV2Fact.pushNotification(
+          stage: TelnyxV2PushVocabulary.stageReceived,
+          observationSource: TelnyxV2PushVocabulary.sourceFcmCallback,
+          push: context,
+          appState: 'background',
+          extra: extra,
+        ).at(receivedAt),
+        callId: delivery.callId,
+      );
+    }
+    final requestedAt = receipt.presentationRequestedAtIso;
+    if (requestedAt != null) {
+      _submitPushObservation(
+        TelnyxV2Fact.callNotification(
+          stage: TelnyxV2PushVocabulary.stagePresentationRequested,
+          observationSource: TelnyxV2PushVocabulary.sourceNotificationApi,
+          surface: TelnyxV2PushVocabulary.surfaceAndroidNotification,
+          uiOwner: TelnyxV2PushVocabulary.uiOwnerHostApp,
+          push: context,
+          extra: extra,
+        ).at(requestedAt),
+        callId: delivery.callId,
+      );
+    }
+    final resultAt = receipt.presentationResultAtIso;
+    if (resultAt != null) {
+      _submitPushObservation(
+        TelnyxV2Fact.callNotification(
+          stage: TelnyxV2PushVocabulary.stagePresentationResult,
+          observationSource: TelnyxV2PushVocabulary.sourceNotificationApi,
+          surface: TelnyxV2PushVocabulary.surfaceAndroidNotification,
+          uiOwner: TelnyxV2PushVocabulary.uiOwnerHostApp,
+          outcome: (receipt.presentationSucceeded ?? false)
+              ? TelnyxV2PushVocabulary.outcomeSucceeded
+              : TelnyxV2PushVocabulary.outcomeFailed,
+          durationMs: receipt.presentationDurationMs,
+          push: context,
+          extra: extra,
+        ).at(resultAt),
+        callId: delivery.callId,
+      );
+    }
+    final removalAt = receipt.removalRequestedAtIso;
+    if (removalAt != null) {
+      _submitPushObservation(
+        TelnyxV2Fact.callNotification(
+          stage: TelnyxV2PushVocabulary.stageRemovalRequested,
+          observationSource: TelnyxV2PushVocabulary.sourceNotificationApi,
+          surface: TelnyxV2PushVocabulary.surfaceAndroidNotification,
+          uiOwner: TelnyxV2PushVocabulary.uiOwnerHostApp,
+          reason: receipt.removalReason,
+          push: context,
+          extra: extra,
+        ).at(removalAt),
+        callId: delivery.callId,
+      );
+    }
+    final removalResultAt = receipt.removalResultAtIso;
+    if (removalResultAt != null) {
+      _submitPushObservation(
+        TelnyxV2Fact.callNotification(
+          stage: TelnyxV2PushVocabulary.stageRemovalResult,
+          observationSource: TelnyxV2PushVocabulary.sourceNotificationApi,
+          surface: TelnyxV2PushVocabulary.surfaceAndroidNotification,
+          uiOwner: TelnyxV2PushVocabulary.uiOwnerHostApp,
+          outcome: (receipt.removalSucceeded ?? false)
+              ? TelnyxV2PushVocabulary.outcomeSucceeded
+              : TelnyxV2PushVocabulary.outcomeFailed,
+          durationMs: receipt.removalDurationMs,
+          push: context,
+          extra: extra,
+        ).at(removalResultAt),
+        callId: delivery.callId,
+      );
+    }
+  }
+
+  /// Observes the outcome of processing one push payload, with the measured
+  /// processing duration when `processing_started` was observed for the same
+  /// delivery.
+  void _observePushProcessingResult({
+    required PushMetaData metadata,
+    required String outcome,
+    String? reason,
+  }) {
+    final delivery = _deliveryFor(
+      voiceSdkId: metadata.voiceSdkId,
+      callId: metadata.callId,
+      messageKind: TelnyxV2PushVocabulary.messageKindIncomingCall,
+    );
+    if (delivery == null) return;
+    if (delivery.processingResulted) return;
+    delivery.processingResulted = true;
+    final startedAt = delivery.processingStartedAt;
+    final durationMs = startedAt == null
+        ? null
+        : DateTime.now()
+            .toUtc()
+            .difference(startedAt)
+            .inMilliseconds
+            .clamp(0, 1 << 31)
+            .toDouble();
+    _submitPushObservation(
+      TelnyxV2Fact.pushNotification(
+        stage: TelnyxV2PushVocabulary.stageProcessingResult,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        push: delivery.context,
+        outcome: outcome,
+        reason: reason,
+        durationMs: durationMs,
+      ),
+    );
+  }
+
+  /// Reports the SDK's push registration declaration for the active login
+  /// configuration, deduplicated per observed state like the native SDKs.
+  void _announcePushRegistration(Config config) {
+    final provider = _pushProviderName;
+    if (provider == null) return;
+    if (config.notificationToken == null || config.notificationToken!.isEmpty) {
+      return;
+    }
+    if (_pushRegistrationAnnounced == 'configured') return;
+    _pushRegistrationAnnounced = 'configured';
+    _submitPushObservation(
+      TelnyxV2Fact.pushRegistration(
+        state: TelnyxV2PushVocabulary.registrationConfigured,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        provider: provider,
+      ),
+    );
+  }
+
+  /// Observes an answer/decline/end requested at the SDK boundary while a push
+  /// delivery is being processed. Delegates to the shared SDK-boundary
+  /// observation with the delivery metadata so the delivery context travels
+  /// with the observation.
+  void _observePushCallAction(PushMetaData metadata, String action) {
+    _observeSdkCallAction(action, metadata: metadata);
+  }
+
+  /// Observes the SDK attaching to the call invite expected behind a push.
+  /// Only deliveries the SDK can correlate (a call id in the push metadata)
+  /// start an attachment attempt, because only those can be verifiably
+  /// resolved against the actual signaling invite. The delivery is retained
+  /// so the attempt still resolves after the push-handoff metadata is
+  /// consumed by the signaling flow.
+  void _observePushAttachmentStarted(PushMetaData metadata) {
+    final delivery = _deliveryFor(
+      voiceSdkId: metadata.voiceSdkId,
+      callId: metadata.callId,
+      messageKind: TelnyxV2PushVocabulary.messageKindIncomingCall,
+    );
+    if (delivery == null || delivery.attachmentResulted) return;
+    if (delivery.attachmentStartedAt != null) return;
+    delivery.attachmentStartedAt = DateTime.now().toUtc();
+    _activePushAttachment = delivery;
+    _submitPushObservation(
+      TelnyxV2Fact.pushAttachment(
+        stage: TelnyxV2PushVocabulary.attachmentStarted,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        push: delivery.context,
+        attemptId: delivery.attemptId,
+      ),
+    );
+  }
+
+  /// Resolves the pending attachment attempt against the actual signaling
+  /// call id: a matching id succeeds, a mismatched id is a real observable
+  /// correlation failure, and no pending attempt observes nothing.
+  void _observePushAttachmentArrival(String? attachedCallId) {
+    final delivery = _activePushAttachment;
+    if (delivery == null) return;
+    final matched = pushMetaDataMatchesCall(
+      _pushMetadataOf(delivery),
+      attachedCallId,
+    );
+    _observePushAttachmentResult(
+      delivery: delivery,
+      outcome: matched ? 'succeeded' : 'failed',
+      reason: matched ? null : 'call_id_mismatch',
+    );
+  }
+
+  /// Observes how an attachment attempt resolved against the actual
+  /// signaling invite. `duration` is measured only when both stages were
+  /// observed in-process; otherwise the value stays unknown.
+  void _observePushAttachmentResult({
+    required _PushDelivery delivery,
+    required String outcome,
+    String? reason,
+  }) {
+    if (delivery.attachmentResulted) return;
+    final startedAt = delivery.attachmentStartedAt;
+    if (startedAt == null) return;
+    delivery.attachmentResulted = true;
+    if (identical(_activePushAttachment, delivery)) {
+      _activePushAttachment = null;
+    }
+    final durationMs = DateTime.now()
+        .toUtc()
+        .difference(startedAt)
+        .inMilliseconds
+        .clamp(0, 1 << 31)
+        .toDouble();
+    _submitPushObservation(
+      TelnyxV2Fact.pushAttachment(
+        stage: TelnyxV2PushVocabulary.attachmentResult,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        push: delivery.context,
+        outcome: outcome,
+        reason: reason,
+        durationMs: durationMs,
+        attemptId: delivery.attemptId,
+      ),
+    );
+  }
+
+  PushMetaData _pushMetadataOf(_PushDelivery delivery) => PushMetaData.fromJson(
+        {'voice_sdk_id': delivery.voiceSdkId, 'call_id': delivery.callId},
+      );
 
   /// Controls whether the client should automatically attempt to reconnect
   /// when the socket connection fails or network connectivity is restored.
@@ -358,7 +1136,7 @@ class TelnyxClient {
   /// This will cancel any reconnection timer for the call
   void onCallStateChangedToActive(String? callId) {
     if (callId != null) {
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'Call $callId state changed to ACTIVE, cancelling reconnection timer',
       );
       _cancelReconnectionTimer(callId);
@@ -447,8 +1225,9 @@ class TelnyxClient {
   void _initStreamControllers() {
     if (_streamControllersInitialized) return;
     _errorStreamController = StreamController<Object>.broadcast(sync: true);
-    _warningStreamController =
-        StreamController<TelnyxWarningEvent>.broadcast(sync: true);
+    _warningStreamController = StreamController<TelnyxWarningEvent>.broadcast(
+      sync: true,
+    );
     _streamControllersInitialized = true;
   }
 
@@ -487,6 +1266,9 @@ class TelnyxClient {
   void _applyStructuredConfig(Config config) {
     // A fresh connect is not an explicit logout — re-enable marker persistence.
     _explicitDisconnectInProgress = false;
+    if (config.serverConfiguration != null) {
+      _applyTelemetryEnvironment(config.serverConfiguration!.environment);
+    }
     // Supersede any in-flight explicit-disconnect clear so it cannot erase the
     // recovery data this new session is about to persist (VSDK-418).
     _recoveryEpoch++;
@@ -557,17 +1339,26 @@ class TelnyxClient {
   /// Respects the [Config.enableStructuredErrors] flag. Never throws — a
   /// failing app callback must not break SDK internals.
   void emitTelnyxError(TelnyxError error, {String? callId}) {
+    // The V2 telemetry surface is independent of the application-facing
+    // structured-error flag: SDK errors are reported as coded error facts
+    // regardless of whether the app listens.
+    callReportV2Owner.callError(error, callId: callId);
     if (!_enableStructuredErrors) return;
     _initStreamControllers();
-    final event =
-        TelnyxErrorEvent(error: error, sessionId: sessid, callId: callId);
+    final event = TelnyxErrorEvent(
+      error: error,
+      sessionId: sessid,
+      callId: callId,
+    );
     // Existing callback
     final cb = onTelnyxError;
     if (cb != null) {
       try {
         cb(event);
       } catch (e) {
-        GlobalLogger().e('onTelnyxError callback threw: $e');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('onTelnyxError callback threw: $e');
       }
     }
     // Stream emission
@@ -585,7 +1376,9 @@ class TelnyxClient {
       try {
         cb(event);
       } catch (e) {
-        GlobalLogger().e('onTelnyxError callback threw: $e');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('onTelnyxError callback threw: $e');
       }
     }
     // Stream emission
@@ -601,6 +1394,10 @@ class TelnyxClient {
     String? reason,
     String? source,
   }) {
+    // The V2 telemetry surface is independent of the application-facing
+    // structured-error flag: quality warnings are reported as call_warning
+    // facts regardless of whether the app listens.
+    callReportV2Owner.callWarning(warning, callId: callId);
     if (!_enableStructuredErrors) return;
     _initStreamControllers();
     final event = TelnyxWarningEvent(
@@ -616,7 +1413,9 @@ class TelnyxClient {
       try {
         cb(event);
       } catch (e) {
-        GlobalLogger().e('onTelnyxWarning callback threw: $e');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('onTelnyxWarning callback threw: $e');
       }
     }
     // Stream emission
@@ -691,7 +1490,8 @@ class TelnyxClient {
   /// Signaling recovery authority: force a socket reconnect/reattach when
   /// signaling is unhealthy.
   void _healthSocketDisconnect() {
-    GlobalLogger().i('Signaling unhealthy, forcing socket reconnect');
+    GlobalLogger(onReport: callReportV2Owner.consoleLog)
+        .i('Signaling unhealthy, forcing socket reconnect');
     emitTelnyxWarning(
       createTelnyxWarning(TelnyxWarningCodes.signalingRecoveryRequired),
       reason: 'Signaling unhealthy — reconnecting socket',
@@ -753,7 +1553,7 @@ class TelnyxClient {
     CandidateEvidence evidence,
   ) {
     if (shouldForceRelayForEvidence(evidence)) {
-      GlobalLogger().w(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).w(
         'Call recovery: direct VPN path failed, replacement call for '
         '$callId will use relay-only ICE once',
       );
@@ -895,7 +1695,9 @@ class TelnyxClient {
     try {
       return await ReconnectTokenStore.getReconnectSessionId();
     } catch (e) {
-      GlobalLogger().w('Failed to read reconnect session id: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('Failed to read reconnect session id: $e');
       return null;
     }
   }
@@ -974,7 +1776,9 @@ class TelnyxClient {
         await ReconnectTokenStore.setReconnectRegion(activeConfig.region.value);
       }
     } catch (e) {
-      GlobalLogger().w('Failed to persist reconnect session: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('Failed to persist reconnect session: $e');
     }
   }
 
@@ -1023,7 +1827,9 @@ class TelnyxClient {
           );
         }
       } catch (e) {
-        GlobalLogger().w('Failed to persist active-calls marker: $e');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).w('Failed to persist active-calls marker: $e');
       }
     }());
   }
@@ -1054,7 +1860,9 @@ class TelnyxClient {
           await ReconnectTokenStore.getActiveCallsRecoveryMarker();
       return _pendingReattach;
     } catch (e) {
-      GlobalLogger().w('Failed to read recovery marker at startup: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('Failed to read recovery marker at startup: $e');
       return null;
     }
   }
@@ -1089,7 +1897,9 @@ class TelnyxClient {
     try {
       await ReconnectTokenStore.clearActiveCallsRecoveryMarker();
     } catch (e) {
-      GlobalLogger().w('Failed to clear stale recovery marker: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('Failed to clear stale recovery marker: $e');
     }
   }
 
@@ -1108,7 +1918,9 @@ class TelnyxClient {
       if (epoch != _recoveryEpoch) return;
       await ReconnectTokenStore.clearAll();
     } catch (e) {
-      GlobalLogger().w('Failed to clear persisted recovery data: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('Failed to clear persisted recovery data: $e');
     }
   }
 
@@ -1135,7 +1947,9 @@ class TelnyxClient {
       // Rebuild the WebSocket URL with the region
       baseHost = '${uri.scheme}://$regionHost:${uri.port}';
 
-      GlobalLogger().i('Using region-specific host: $baseHost');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('Using region-specific host: $baseHost');
     }
 
     // Add voice SDK ID if provided. Only the URL carries it — it is never
@@ -1205,8 +2019,20 @@ class TelnyxClient {
   /// ```
   void setServerConfiguration(TxServerConfiguration configuration) {
     _serverConfiguration = configuration;
-    GlobalLogger().i(
+    _applyTelemetryEnvironment(configuration.environment);
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient :: Server configuration updated: ${configuration.socketUrl}',
+    );
+  }
+
+  /// Keeps the V2 telemetry environment aligned with the signaling
+  /// environment: an explicit DEV server selection must never be reported to
+  /// the production telemetry environment, and the reverse.
+  void _applyTelemetryEnvironment(WebRTCEnvironment environment) {
+    callReportV2Owner.setEnvironment(
+      environment == WebRTCEnvironment.development
+          ? 'development'
+          : 'production',
     );
   }
 
@@ -1216,6 +2042,44 @@ class TelnyxClient {
   /// 1. Custom ICE servers from Config (iceServers property)
   /// 2. ICE servers from serverConfiguration (webRTCIceServers property)
   /// 3. Default ICE servers from serverConfiguration
+  int get reportingIceServersCount => _getEffectiveIceServers().length;
+
+  /// The effective ICE servers the calls of this client use (defaults
+  /// included), as the V2 `call_started` extra reports them.
+  List<TxIceServer> get effectiveIceServers => _getEffectiveIceServers();
+
+  bool get reportingCustomIceServers =>
+      (_storedCredentialConfig ?? _storedTokenConfig)?.iceServers?.isNotEmpty ==
+      true;
+
+  /// V2 Call Report connect chain start (JS SessionTelemetry): the first
+  /// connect reports `sdk_creation_started` with the SDK options and the
+  /// redacted client options; every connect opens a `session_timings` chain.
+  /// Telemetry never breaks the connect.
+  void _reportV2ConnectStarted(Config config) {
+    try {
+      final iceServers = ice_resolver.resolveEffectiveIceServers(
+        configIceServers: config.iceServers,
+        serverConfig: config.serverConfiguration,
+        defaultServerConfig: _serverConfiguration,
+      );
+      callReportV2Owner
+        ..sdkCreationStarted(
+          v2SdkOptions(
+            config,
+            iceServers,
+            pushProvider:
+                defaultTargetPlatform == TargetPlatform.iOS ? 'apns' : 'fcm',
+          ),
+          v2RawClientOptions(v2ClientOptionsOf(config)),
+        )
+        ..connectCalled();
+    } catch (error) {
+      GlobalLogger(onReport: callReportV2Owner.consoleLog)
+          .d('V2 sdk_creation_started skipped: $error');
+    }
+  }
+
   List<TxIceServer> _getEffectiveIceServers() {
     final config = _storedCredentialConfig ?? _storedTokenConfig;
     return ice_resolver.resolveEffectiveIceServers(
@@ -1266,6 +2130,7 @@ class TelnyxClient {
 
   void _invalidateConnectionGeneration() {
     _connectionGeneration++;
+    _v2ServerSessionId = null;
     _cancelDelayedConnectionTimers();
     _isAttaching = false;
   }
@@ -1298,14 +2163,39 @@ class TelnyxClient {
 
   bool _prepareForConnection() {
     if (_disposed) {
-      GlobalLogger().w('TelnyxClient is disposed and cannot reconnect');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('TelnyxClient is disposed and cannot reconnect');
       return false;
     }
     _invalidateConnectionGeneration();
     _invalidateGatewayResponseTimer();
     _closed = false;
     _checkReconnection();
+    _reportInitialNetwork();
     return true;
+  }
+
+  /// The connectivity stream only reports changes, so the first connect asks
+  /// for the current network once and reports it (`initial`) ahead of the
+  /// socket facts; the stream's first matching report is then deduplicated.
+  void _reportInitialNetwork() {
+    if (_previousNetworkFact != null) return;
+    callReportV2Owner.initialNetwork(() async {
+      if (_previousNetworkFact != null) return null;
+      final List<ConnectivityResult> results;
+      try {
+        results = await _connectivityCheck().timeout(
+          const Duration(milliseconds: 1500),
+        );
+      } catch (_) {
+        return null;
+      }
+      if (_previousNetworkFact != null) return null;
+      final fact = _networkFactFor(results);
+      _previousNetworkFact = fact;
+      return fact;
+    });
   }
 
   void _checkReconnection() {
@@ -1316,14 +2206,25 @@ class TelnyxClient {
     ) {
       if (_isTornDown) return;
 
-      GlobalLogger().i(
-        'Connectivity changed: ${connectivityResult.join(", ")}',
-      );
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('Connectivity changed: ${connectivityResult.join(", ")}');
+
+      _submitNetworkFact(connectivityResult);
 
       // On the first emission, just store the initial state and do nothing.
       // This prevents treating the initial status report as a connectivity change.
       if (_previousConnectivityResult == null) {
         _previousConnectivityResult = connectivityResult;
+        if (connectivityResult.contains(ConnectivityResult.none)) {
+          // The first report of no connectivity IS the loss itself, not an
+          // initial status report (E4: airplane mode flipped right after the
+          // listener was registered): handle it like any other network loss.
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('No available network types');
+          _handleNetworkLost();
+        }
         return;
       }
 
@@ -1333,7 +2234,9 @@ class TelnyxClient {
 
       // If the connectivity state hasn't changed, there's nothing to do.
       if (setEquals(currentSet, previousSet)) {
-        GlobalLogger().i('Connectivity state is the same as before, ignoring.');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Connectivity state is the same as before, ignoring.');
         return;
       }
 
@@ -1343,14 +2246,18 @@ class TelnyxClient {
       if (_isAttaching) return;
 
       if (connectivityResult.contains(ConnectivityResult.none)) {
-        GlobalLogger().i('No available network types');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('No available network types');
         _handleNetworkLost();
         return;
       }
 
       if (connectivityResult.contains(ConnectivityResult.mobile) ||
           connectivityResult.contains(ConnectivityResult.wifi)) {
-        GlobalLogger().i('Network available: ${connectivityResult.join(", ")}');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Network available: ${connectivityResult.join(", ")}');
         if (!_isAttaching) {
           _handleNetworkReconnection(NetworkReason.networkSwitch);
         }
@@ -1365,14 +2272,129 @@ class TelnyxClient {
     unawaited(subscription.cancel());
     _connectivitySubscription = null;
     _previousConnectivityResult = null;
+    _previousNetworkFact = null;
+  }
+
+  /// Maps a connectivity report to the single V2 `network_changed` fact it
+  /// represents and records the transition (B2): an offline report is
+  /// `network_type: none, online: false` and a recovery names its trigger, so
+  /// the offline transition is emitted like the online side. Deduplicated on
+  /// the (type, online) pair; the first observation is marked `initial`.
+  void _submitNetworkFact(List<ConnectivityResult> connectivityResult) {
+    final (type, online) = _networkFactFor(connectivityResult);
+    final previous = _previousNetworkFact;
+    if (previous == (type, online)) return;
+    _previousNetworkFact = (type, online);
+    final trigger = previous == null
+        ? 'initial'
+        : previous.$2 && !online
+            ? 'offline'
+            : !previous.$2 && online
+                ? 'online'
+                : 'connection_change';
+    callReportV2Owner.networkChanged(
+      networkType: type,
+      online: online,
+      initial: previous == null,
+      trigger: trigger,
+    );
+  }
+
+  /// Classifies a connectivity report as one (network_type, online) pair for
+  /// the V2 Call Report: none/offline, else the best available access type.
+  (String, bool) _networkFactFor(List<ConnectivityResult> connectivityResult) {
+    if (connectivityResult.contains(ConnectivityResult.none)) {
+      return ('none', false);
+    }
+    if (connectivityResult.contains(ConnectivityResult.wifi)) {
+      return ('wifi', true);
+    }
+    if (connectivityResult.contains(ConnectivityResult.mobile)) {
+      return ('cellular', true);
+    }
+    if (connectivityResult.contains(ConnectivityResult.ethernet)) {
+      return ('ethernet', true);
+    }
+    return ('unknown', true);
   }
 
   void _closeSocketSafely() {
     try {
       txSocket.close();
     } catch (error) {
-      GlobalLogger().e('close() | error closing the WebSocket: $error');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).e('close() | error closing the WebSocket: $error');
     }
+  }
+
+  /// Adopts the server's session id from a login (`logged in`) or gateway
+  /// state result, like JS 2.28.2 (`this.sessionid = response.sessid`) and
+  /// native Android (`onLoginSuccessful`). The locally generated id is only
+  /// a placeholder: a recovery login must present the server's session id
+  /// with `attach_call`, otherwise the server opens a new session, reattaches
+  /// nothing and the live call never recovers media (OVN-XPV-1 B4).
+  void _adoptServerSessionId(Map<dynamic, dynamic> serverResult) {
+    final serverSessid = serverResult['sessid'];
+    if (serverSessid is! String || serverSessid.isEmpty) return;
+    final params = serverResult['params'];
+    final isLogin = serverResult['message'] == 'logged in';
+    final isGatewayState = params is Map && params['state'] is String;
+    if (!isLogin && !isGatewayState) return;
+    if (sessid == serverSessid) return;
+    GlobalLogger(onReport: callReportV2Owner.consoleLog)
+        .i('Adopting server session id');
+    sessid = serverSessid;
+  }
+
+  /// Reports whether the device currently has no network connectivity, used by
+  /// [TxSocket] to classify an unannounced signaling socket close as
+  /// `closed_by network` in the V2 Call Report (E4). Prefers a live
+  /// connectivity check and falls back to the last reported state.
+  Future<bool> _isNetworkLostNow() async {
+    try {
+      final results = await _connectivityCheck().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () =>
+            _previousConnectivityResult ?? const <ConnectivityResult>[],
+      );
+      return results.contains(ConnectivityResult.none);
+    } catch (_) {
+      return (_previousConnectivityResult ?? const <ConnectivityResult>[])
+          .contains(ConnectivityResult.none);
+    }
+  }
+
+  /// E5: reports a failed `getUserMedia` (or otherwise failed media setup) on
+  /// [callId] as a coded V2 `error` ([errorCode], default 42003
+  /// MEDIA_GET_USER_MEDIA_FAILED; the media classifier passes 42001 for a
+  /// denied permission), surfaces it through the structured [onTelnyxError]
+  /// path, and tears the call down locally so it does not dangle in the
+  /// `new`/`connecting` state without ever reaching signaling.
+  void failCallForMediaSetupError(
+    String? callId,
+    Object error, {
+    int errorCode = TelnyxErrorCodes.mediaGetUserMediaFailed,
+  }) {
+    emitStructuredErrorCode(
+      errorCode,
+      originalError: error,
+      callId: callId,
+    );
+    final call = callId == null ? null : calls[callId];
+    if (call == null) return;
+    call.failLocallyForMediaSetupError();
+  }
+
+  /// E5: tears [callId] down locally after a failed media setup without
+  /// emitting another fact (idempotent); used by the async invite/answer
+  /// paths when the coded error has already been reported.
+  void endCallForMediaSetupError(String? callId) {
+    final call = callId == null ? null : calls[callId];
+    if (call == null) return;
+    if (call.callState.isDone || call.callState.isDropped) return;
+    if (call.callState == CallState.error) return;
+    call.failLocallyForMediaSetupError();
   }
 
   /// Set the custom logger for the SDK
@@ -1438,17 +2460,21 @@ class TelnyxClient {
   /// ```
   Future<List<AudioCodec>> getSupportedAudioCodecs() async {
     try {
-      GlobalLogger().d('Querying WebRTC audio codecs via RTP capabilities');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).d('Querying WebRTC audio codecs via RTP capabilities');
       // Convert to AudioCodec list
       final codecs = await CodecUtils.getSupportedAudioCodecs();
 
-      GlobalLogger().d(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).d(
         'Retrieved ${codecs.length} audio codecs: ${codecs.map((c) => c.mimeType).toList()}',
       );
 
       return codecs;
     } catch (e) {
-      GlobalLogger().e('Error retrieving supported audio codecs: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).e('Error retrieving supported audio codecs: $e');
       return [];
     }
   }
@@ -1476,11 +2502,24 @@ class TelnyxClient {
     if (_connectionStatus != newStatus) {
       _connectionStatus = newStatus;
       onConnectionStateChanged?.call(_connectionStatus);
+      if (newStatus == ConnectionStatus.clientReady) {
+        // A login completed: flush any pending background receipt no call
+        // consumed (for example a missed call the main isolate never
+        // handled), so the delivery observations are reported even when no
+        // call handling runs.
+        unawaited(replayPendingPushReceipts());
+      }
     }
   }
 
   void _handleNetworkLost() {
     _updateConnectionState(false);
+    // Confirmed offline: JS emits NETWORK_OFFLINE (48001) on the browser
+    // `offline` event and native Android on the confirmed drop.
+    emitStructuredErrorCode(
+      TelnyxErrorCodes.networkOffline,
+      message: 'Device is offline',
+    );
     for (var call in activeCalls().values) {
       call.callHandler.changeState(
         CallState.dropped.withNetworkReason(NetworkReason.networkLost),
@@ -1488,15 +2527,91 @@ class TelnyxClient {
       // Start a reconnection timeout timer for this call
       _startReconnectionTimer(call);
     }
+    _startOfflineRecoveryLoop();
+  }
+
+  /// Injects the connectivity and retry state [TxSocket] stamps on a V2
+  /// `socket_failed` (JS `navigator.onLine` and `hasAutoReconnect()`).
+  void _wireSocketFailureReporting() {
+    txSocket
+      ..onlineNow = (() => !(_previousConnectivityResult ?? const [])
+          .contains(ConnectivityResult.none))
+      ..socketFailureWillRetry = (() => _offlineRetryActive);
+  }
+
+  /// Gap #2: JS keeps reconnecting while offline (each attempt that never
+  /// opens is a `socket_failed`). With auto-reconnect and a call to recover,
+  /// retry the socket on the JS backoff until the network is back, the call
+  /// gives up, or the client reconnects/tears down. The connection
+  /// generation is not bumped, so the reconnection timers still give up.
+  void _startOfflineRecoveryLoop() {
+    if (_offlineRetryActive || !_autoReconnectLogin || _isTornDown) return;
+    if (activeCalls().isEmpty) return;
+    _offlineRetryActive = true;
+    _offlineRetryAttempts = 0;
+    _scheduleOfflineRetry(_connectionGeneration);
+  }
+
+  void _scheduleOfflineRetry(int generation) {
+    _offlineRetryTimer?.cancel();
+    _offlineRetryTimer = Timer(
+      offlineReconnectDelayFor(_offlineRetryAttempts + 1),
+      () => _offlineRetry(generation),
+    );
+  }
+
+  void _offlineRetry(int generation) {
+    _offlineRetryTimer = null;
+    if (!_offlineRetryActive) return;
+    if (_isTornDown ||
+        !_isActiveConnectionGeneration(generation) ||
+        activeCalls().isEmpty) {
+      _stopOfflineRecoveryLoop();
+      return;
+    }
+    // The previous socket has not closed yet: nothing to reconnect.
+    if (txSocket.isOpen) {
+      _scheduleOfflineRetry(generation);
+      return;
+    }
+    _offlineRetryAttempts++;
+    txSocket
+      ..onOpen = () {
+        if (!_offlineRetryActive) return;
+        // Reachable again: hand over to the regular network-back recovery.
+        _handleNetworkReconnection(NetworkReason.networkSwitch);
+      }
+      ..onMessage = (_) {}
+      ..onClose = (int code, String reason) {
+        if (!_offlineRetryActive) return;
+        // A failed reconnect attempt is a WebSocket error in JS (`ws.onerror`
+        // -> WEBSOCKET_ERROR 45002) and native (OkHttp onFailure).
+        emitStructuredErrorCode(
+          TelnyxErrorCodes.webSocketError,
+          message: 'WebSocket connect failed [$code, $reason]',
+        );
+        _scheduleOfflineRetry(generation);
+      }
+      ..connect();
+  }
+
+  void _stopOfflineRecoveryLoop() {
+    _offlineRetryActive = false;
+    _offlineRetryTimer?.cancel();
+    _offlineRetryTimer = null;
   }
 
   void _handleNetworkReconnection(NetworkReason reason) {
-    // Check if autoReconnect is enabled before attempting network reconnection
+    _stopOfflineRecoveryLoop();
+    // Check for autoReconnect is enabled before attempting network reconnection
     if (!_autoReconnectLogin) {
-      GlobalLogger().i(
-        'AutoReconnect is disabled, not attempting network reconnection',
-      );
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('AutoReconnect is disabled, not attempting network reconnection');
       for (var call in activeCalls().values) {
+        if (call.callState.isDropped || call.callState.isReconnecting) {
+          call.markRecoveryExhaustedForReporting();
+        }
         call.callHandler.changeState(
           CallState.dropped.withNetworkReason(NetworkReason.networkLost),
         );
@@ -1505,7 +2620,7 @@ class TelnyxClient {
       return;
     }
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Handling network reconnection (reason: $reason, autoReconnect: $_autoReconnectLogin)',
     );
     // The client reconnect owns recovery for a path change. The
@@ -1536,7 +2651,9 @@ class TelnyxClient {
     // Cancel any existing timer for this call
     _cancelReconnectionTimer(call.callId);
 
-    GlobalLogger().i('Starting reconnection timer for call ${call.callId}');
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('Starting reconnection timer for call ${call.callId}');
     final connectionGeneration = _connectionGeneration;
 
     // Create a new timer
@@ -1551,7 +2668,15 @@ class TelnyxClient {
 
         // Check if the call is still in the reconnecting state
         if (calls.containsKey(call.callId)) {
-          GlobalLogger().i('Reconnection timeout for call ${call.callId}');
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('Reconnection timeout for call ${call.callId}');
+
+          // Recovery gave up: the recovering call ends `network_lost` with
+          // the RECOVERY_ON_TIMER_EXPIRE cause (not a local hangup).
+          if (call.callState.isDropped || call.callState.isReconnecting) {
+            call.markRecoveryExhaustedForReporting();
+          }
 
           // Change the call state to dropped
           call.callHandler.changeState(
@@ -1563,6 +2688,7 @@ class TelnyxClient {
         }
         // Remove the timer from the map
         _reconnectionTimers.remove(call.callId);
+        if (activeCalls().isEmpty) _stopOfflineRecoveryLoop();
       },
     );
   }
@@ -1572,11 +2698,14 @@ class TelnyxClient {
     if (callId != null && _reconnectionTimers.containsKey(callId)) {
       _reconnectionTimers[callId]?.cancel();
       _reconnectionTimers.remove(callId);
-      GlobalLogger().i('Cancelled reconnection timer for call $callId');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('Cancelled reconnection timer for call $callId');
     }
   }
 
   void _cancelReconnectionTimers() {
+    _stopOfflineRecoveryLoop();
     for (final timer in _reconnectionTimers.values) {
       timer.cancel();
     }
@@ -1588,7 +2717,7 @@ class TelnyxClient {
     // Cancel any existing timeout
     _cancelPendingAnswerTimeout();
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Starting pending answer timeout (${_pushAnswerTimeoutDuration.inSeconds}s)',
     );
 
@@ -1604,7 +2733,9 @@ class TelnyxClient {
     if (_pendingAnswerTimeout != null) {
       _pendingAnswerTimeout?.cancel();
       _pendingAnswerTimeout = null;
-      GlobalLogger().i('Cancelled pending answer timeout');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('Cancelled pending answer timeout');
     }
   }
 
@@ -1644,11 +2775,13 @@ class TelnyxClient {
       // Add to pending candidates map
       final candidates = pendingIceCandidates.putIfAbsent(callId, () => [])
         ..add(pendingCandidate);
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'Queued ICE candidate for call $callId. Total queued: ${candidates.length}',
       );
     } else {
-      GlobalLogger().w('No call found for ID: $callId');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('No call found for ID: $callId');
     }
   }
 
@@ -1658,19 +2791,21 @@ class TelnyxClient {
   void _processQueuedIceCandidates(String callId) {
     final call = calls[callId];
     if (call == null) {
-      GlobalLogger().w(
-        'No call found for ID: $callId when processing queued candidates',
-      );
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('No call found for ID: $callId when processing queued candidates');
       return;
     }
 
     final candidates = pendingIceCandidates[callId];
     if (candidates == null || candidates.isEmpty) {
-      GlobalLogger().i('No queued ICE candidates to process for call $callId');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('No queued ICE candidates to process for call $callId');
       return;
     }
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Processing ${candidates.length} queued ICE candidates for call $callId',
     );
 
@@ -1684,16 +2819,16 @@ class TelnyxClient {
             candidate.sdpMid,
             candidate.sdpMLineIndex,
           );
-          GlobalLogger().i(
-            'Successfully processed queued candidate for call $callId',
-          );
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('Successfully processed queued candidate for call $callId');
         } else {
-          GlobalLogger().w(
+          GlobalLogger(onReport: callReportV2Owner.consoleLog).w(
             'Peer connection is null for call $callId, cannot process candidate',
           );
         }
       } catch (e) {
-        GlobalLogger().e(
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).e(
           'Error processing queued candidate for call $callId: ${e.toString()}',
         );
       }
@@ -1701,16 +2836,27 @@ class TelnyxClient {
 
     // Clear the processed candidates
     pendingIceCandidates.remove(callId);
-    GlobalLogger().i('Cleared processed candidates for call $callId');
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('Cleared processed candidates for call $callId');
   }
 
   /// Handles the timeout when no INVITE is received after accepting from push
   void _handlePendingAnswerTimeout() {
     if (_isTornDown) return;
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Pending answer timeout expired - no INVITE received within ${_pushAnswerTimeoutDuration.inSeconds} seconds',
     );
+
+    final pendingAttachment = _activePushAttachment;
+    if (pendingAttachment != null) {
+      _observePushAttachmentResult(
+        delivery: pendingAttachment,
+        outcome: 'failed',
+        reason: 'invite_timeout',
+      );
+    }
 
     // Reset the pending answer flag
     _pendingAnswerFromPush = false;
@@ -1732,7 +2878,6 @@ class TelnyxClient {
       method: SocketMethod.bye,
       params: ReceiveByeParams(
         callID: callId,
-        sipCallId: callId,
         sipCode: terminationReason.sipCode,
         causeCode: terminationReason.causeCode,
         cause: terminationReason.cause,
@@ -1741,9 +2886,9 @@ class TelnyxClient {
     );
 
     final byeMessageJson = jsonEncode(byeMessage.toJson());
-    GlobalLogger().i(
-      'Sending BYE message due to pending answer timeout: $byeMessageJson',
-    );
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('Sending BYE message due to pending answer timeout: $byeMessageJson');
 
     final receivedMessage = ReceivedMessage(
       jsonrpc: JsonRPCConstant.jsonrpc,
@@ -1768,7 +2913,7 @@ class TelnyxClient {
     _isCallFromPush = false;
     _pushMetaData = null;
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Pending answer timeout handled - call terminated with ORIGINATOR_CANCEL',
     );
   }
@@ -1785,19 +2930,44 @@ class TelnyxClient {
   /// - [pushMetaData]: The metadata received from the push notification.
   /// - [credentialConfig]: The credential configuration for login (if using credentials).
   /// - [tokenConfig]: The token configuration for login (if using a token).
-  void handlePushNotification(
+  Future<void> handlePushNotification(
     PushMetaData pushMetaData,
     CredentialConfig? credentialConfig,
     TokenConfig? tokenConfig,
-  ) {
-    GlobalLogger().i(
+  ) async {
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient.handlePushNotification: Called. PushMetaData: ${jsonEncode(pushMetaData.toJson())}',
     );
 
+    await _observePushProcessingStarted(pushMetaData);
+
+    if (credentialConfig == null && tokenConfig == null) {
+      // Without a config the socket would open but never log in, so the
+      // server never re-delivers the parked INVITE and (for an answer) the
+      // pending-answer timeout later ends the call. Fail loudly instead.
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).e(
+        'TelnyxClient.handlePushNotification: no CredentialConfig or '
+        'TokenConfig provided - cannot log in to handle push for call '
+        '${pushMetaData.callId}; ignoring it',
+      );
+      _observePushProcessingResult(
+        metadata: pushMetaData,
+        outcome: TelnyxV2PushVocabulary.outcomeRejected,
+        reason: 'missing_login_config',
+      );
+      return;
+    }
+
     if (pushMetaData.isDecline == true) {
-      GlobalLogger().i(
+      // The call is being declined: consume the stored push handoff for this
+      // call so a later launch cannot re-handle the already-declined
+      // delivery. Both isolates share this decline path.
+      await clearPushMetaDataForCall(pushMetaData.callId);
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient.handlePushNotification: Decline case - using simplified decline logic with decline_push parameter',
       );
+      _observePushProcessingResult(metadata: pushMetaData, outcome: 'accepted');
+      _observePushCallAction(pushMetaData, 'decline');
       // For decline, we use a simplified approach: connect, login with decline_push=true, then disconnect
       _connectWithCallBack(pushMetaData, () {
         if (credentialConfig != null) {
@@ -1811,8 +2981,11 @@ class TelnyxClient {
 
     // For accept and normal cases, use the existing logic
     _isCallFromPush = true;
+    if (pushMetaData.callId != null) {
+      _observePushAttachmentStarted(pushMetaData);
+    }
     if (pushMetaData.isAnswer == true) {
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient.handlePushNotification: _pendingAnswerFromPush will be set to true',
       );
       _pendingAnswerFromPush = true;
@@ -1820,16 +2993,17 @@ class TelnyxClient {
       // This allows the backend to dismiss the call on other devices
       _answeredDeviceToken =
           credentialConfig?.notificationToken ?? tokenConfig?.notificationToken;
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient.handlePushNotification: Stored answeredDeviceToken: ${_answeredDeviceToken != null ? "[present]" : "null"}',
       );
       // Start the timeout timer for pending answer
       _startPendingAnswerTimeout();
     } else {
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient.handlePushNotification: _pendingAnswerFromPush remains false',
       );
     }
+    _observePushProcessingResult(metadata: pushMetaData, outcome: 'accepted');
 
     _connectWithCallBack(pushMetaData, () {
       if (credentialConfig != null) {
@@ -1842,10 +3016,21 @@ class TelnyxClient {
 
   /// Internal method for credential login with decline_push parameter
   void _credentialLoginWithDecline(CredentialConfig config) {
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient._credentialLoginWithDecline: Sending login with decline_push=true',
     );
     final uuid = const Uuid().v4();
+    // Resume the V2 telemetry transport for this login exactly like the
+    // regular credentialLogin does: the app's pause-disconnect suspended it,
+    // and without this the decline's frames (push events, call_action
+    // decline, socket_closed) queue against a suspended sender and are
+    // dropped by the post-decline disconnect (W22-FL-PUSHDECLINE).
+    // nextLogin precedes configureSip because login_started is emitted BY
+    // the configure call (KMP API C3).
+    callReportV2Owner
+      ..nextLogin(null, uuid)
+      ..configureSip(config.sipUser, config.sipPassword);
+    _reportPushDeclineEnded();
     final user = config.sipUser;
     final password = config.sipPassword;
     final notificationToken = config.notificationToken;
@@ -1869,6 +3054,7 @@ class TelnyxClient {
     );
 
     final loginParams = LoginParams(
+      sdkInstanceId: callReportV2Owner.sdkInstanceId,
       login: user,
       passwd: password,
       loginParams: {'decline_push': 'true'},
@@ -1888,21 +3074,70 @@ class TelnyxClient {
     final String jsonLoginMessage = jsonEncode(loginMessage);
     txSocket.send(jsonLoginMessage);
 
-    // Disconnect after sending the decline login message
-    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () {
-      GlobalLogger().i(
+    // Disconnect after sending the decline login message. The decline is
+    // applied by the server from the login message itself, but the V2
+    // telemetry queue (push events, call_action decline, call_ended rejected,
+    // socket_closed) is drained asynchronously: disconnect() suspends the
+    // telemetry owner first and a subsequent shutdown rejects and clears
+    // whatever is still queued, so a bare disconnect 1 s after open drops the
+    // decline's terminal frames (W17-FL-PUSHDECLINE, call
+    // 892f7242-fbea-410d-a12f-18cc75714216: device seq 45-82 emitted, backend
+    // instance 77945a0d stopped at 41). Wait for a bounded flush, then go.
+    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () async {
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient._credentialLoginWithDecline: Disconnecting after decline login',
       );
+      await awaitCallReportV2Flush();
       disconnect();
     });
   }
 
+  /// Reports the pushed call that is being declined from the notification as
+  /// an inbound V2 call that ended `rejected` (CALL_REJECTED) before answer.
+  /// The decline-push path never creates a [Call], so without this the
+  /// callee leg has only push events: no callee call record on the backend
+  /// (direction "") and no `call_ended` (W22-FL-PUSHDECLINE, parity with
+  /// native Android/iOS). Queued after the login's transport configure, so it
+  /// is drained by the bounded flush before the decline disconnect.
+  void _reportPushDeclineEnded() {
+    final metadata = _pushMetaData;
+    final callId = metadata?.callId;
+    if (metadata == null || callId == null || callId.isEmpty) return;
+    final v2 = callReportV2Owner.beginCall(
+      callId,
+      outbound: false,
+      iceServersCount: 0,
+      customIceServers: false,
+      callerNumber: metadata.callerNumber,
+      callerName: metadata.callerName,
+    );
+    if (!v2.beginEnd()) return;
+    v2.ended(
+      reason: 'local_hangup',
+      lastState: CallState.ringing,
+      answered: false,
+      durationMs: 0,
+      termination: const CallTerminationReason(
+        cause: 'CALL_REJECTED',
+        causeCode: 21,
+      ),
+      initiator: 'push:decline',
+    );
+  }
+
   /// Internal method for token login with decline_push parameter
   void _tokenLoginWithDecline(TokenConfig config) {
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient._tokenLoginWithDecline: Sending login with decline_push=true',
     );
     final uuid = const Uuid().v4();
+    // See _credentialLoginWithDecline: resume the V2 telemetry transport.
+    // nextLogin precedes configureToken because login_started is emitted BY
+    // the configure call (KMP API C3).
+    callReportV2Owner
+      ..nextLogin(null, uuid)
+      ..configureToken(config.sipToken);
+    _reportPushDeclineEnded();
     final token = config.sipToken;
     final notificationToken = config.notificationToken;
     UserVariables? notificationParams;
@@ -1925,6 +3160,7 @@ class TelnyxClient {
     );
 
     final loginParams = LoginParams(
+      sdkInstanceId: callReportV2Owner.sdkInstanceId,
       loginToken: token,
       loginParams: {'decline_push': 'true'},
       userVariables: notificationParams,
@@ -1943,14 +3179,24 @@ class TelnyxClient {
     final String jsonLoginMessage = jsonEncode(loginMessage);
     txSocket.send(jsonLoginMessage);
 
-    // Disconnect after sending the decline login message
-    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () {
-      GlobalLogger().i(
+    // Disconnect after sending the decline login message, after a bounded V2
+    // flush: same reasoning as _credentialLoginWithDecline — disconnect()
+    // suspends the telemetry owner and a shutdown rejects the still-queued
+    // decline's terminal frames, so the flush must complete first.
+    _scheduleConnectionTimer(const Duration(milliseconds: 1000), () async {
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient._tokenLoginWithDecline: Disconnecting after decline login',
       );
+      await awaitCallReportV2Flush();
       disconnect();
     });
   }
+
+  /// How long a stored push handoff stays processable at launch. The stored
+  /// metadata exists so one isolate can hand a push to another (background
+  /// accept intent, launch handling); once it ages out, the call invite it
+  /// pointed at is no longer joinable.
+  static const Duration pushMetadataStaleAfter = Duration(seconds: 60);
 
   /// Sets the push metadata for the client and saves it to the shared preferences
   /// The [isAnswer] flag is used to determine if the push notification indicates that we should answer the pending invite
@@ -1963,17 +3209,193 @@ class TelnyxClient {
     final Map<String, dynamic> metaData = jsonDecode(pushMetaData['metadata']);
     metaData['isAnswer'] = isAnswer;
     metaData['isDecline'] = isDecline;
+    metaData['push_received_at_ms'] = DateTime.now().millisecondsSinceEpoch;
     PreferencesStorage.saveMetadata(jsonEncode(metaData));
   }
 
-  /// Gets the push metadata for the client
+  /// Gets the push metadata for the client, or null when the stored handoff is
+  /// missing or older than [pushMetadataStaleAfter]: the call invite it
+  /// pointed at is no longer joinable, so it is dropped (and cleared) instead
+  /// of being re-handled at launch.
   static Future<Map<String, dynamic>?> getPushData() async {
-    return await PreferencesStorage.getMetaData();
+    final pushData = await PreferencesStorage.getMetaData();
+    if (pushData == null) return null;
+    final receivedAtMs = pushData['push_received_at_ms'];
+    if (receivedAtMs is int) {
+      final ageMs = DateTime.now().millisecondsSinceEpoch - receivedAtMs;
+      if (ageMs > pushMetadataStaleAfter.inMilliseconds) {
+        GlobalLogger().i(
+          'Ignoring stored push metadata older than '
+          '${pushMetadataStaleAfter.inSeconds}s (age: ${ageMs}ms)',
+        );
+        clearPushMetaData();
+        return null;
+      }
+    }
+    return pushData;
+  }
+
+  /// Records the receipt of one push delivery observed by the FCM background
+  /// isolate.
+  ///
+  /// The FCM background isolate sees the OS delivery callback but owns no
+  /// reporting client, so it records the delivery id, the receipt time and the
+  /// notification presentation timing; the main isolate replays the
+  /// observation through its reporting owner when [handlePushNotification]
+  /// first processes that call's push. Only ids and timestamps are persisted.
+  /// Set [provider]/[channel] to the delivery service (`'fcm'` / `'fcm_data'`)
+  /// and [messageKind] to what the push is about (`'incoming_call'` /
+  /// `'missed_call'`); the missed-call push carries its
+  /// [removalRequestedAt]/[removalReason]/[removalResultAt] instead of
+  /// presentation timing. Pass an already-pending delivery's push id so the
+  /// removal stays correlated to that delivery.
+  static Future<void> recordBackgroundPushReceipt({
+    required String pushId,
+    String? voiceSdkId,
+    String? callId,
+    String? messageKind,
+    String? provider,
+    String? channel,
+    DateTime? receivedAt,
+    DateTime? presentationRequestedAt,
+    DateTime? presentationResultAt,
+    bool? presentationSucceeded,
+    double? presentationDurationMs,
+    DateTime? removalRequestedAt,
+    String? removalReason,
+    DateTime? removalResultAt,
+    bool? removalSucceeded,
+    double? removalDurationMs,
+  }) async {
+    final kind = messageKind ?? TelnyxV2PushVocabulary.messageKindIncomingCall;
+    if (kind == TelnyxV2PushVocabulary.messageKindIncomingCall) {
+      // The mapping is persisted before the receipt: a cleanup push that
+      // correlates to this delivery must find its incoming push id even when
+      // the process dies between the two writes.
+      await IncomingPushIdStore.recordIncomingPushId(
+        callId: callId,
+        pushId: pushId,
+      );
+    }
+    return PendingPushReceiptStore.record(
+      PendingPushReceipt(
+        pushId: pushId,
+        voiceSdkId: voiceSdkId,
+        callId: callId,
+        messageKind: kind,
+        provider: provider,
+        channel: channel,
+        receivedAtIso: receivedAt?.toUtc().toIso8601String(),
+        presentationRequestedAtIso:
+            presentationRequestedAt?.toUtc().toIso8601String(),
+        presentationResultAtIso:
+            presentationResultAt?.toUtc().toIso8601String(),
+        presentationSucceeded: presentationSucceeded,
+        presentationDurationMs: presentationDurationMs,
+        removalRequestedAtIso: removalRequestedAt?.toUtc().toIso8601String(),
+        removalReason: removalReason,
+        removalResultAtIso: removalResultAt?.toUtc().toIso8601String(),
+        removalSucceeded: removalSucceeded,
+        removalDurationMs: removalDurationMs,
+        recordedAtMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  /// The push id of the pending incoming-call receipt for [callId], without
+  /// consuming anything, or null when none is pending. Lets the background
+  /// isolate record a missed-call removal under the delivery's id.
+  static Future<String?> pendingIncomingPushIdForCall(String? callId) {
+    return PendingPushReceiptStore.pendingIncomingPushIdForCall(callId);
+  }
+
+  /// Replays every pending background receipt no call has consumed: the
+  /// delivery observations (received, notification presentation, missed-call
+  /// removal) recorded by the FCM background isolate while no call handling
+  /// ran. Entries are grouped by call id so each call's observations share one
+  /// correlation id; every entry is deleted before its observations are
+  /// submitted.
+  ///
+  /// Hosts call this on the next CallKit event, app resume, or FCM message
+  /// observed by the main isolate, and the SDK also flushes pending entries
+  /// when a login reaches `clientReady`.
+  Future<void> replayPendingPushReceipts() async {
+    if (_flushingPendingReceipts) return;
+    _flushingPendingReceipts = true;
+    try {
+      final Map<String, List<PendingPushReceipt>> pending;
+      try {
+        pending = await PendingPushReceiptStore.takeAll();
+      } catch (_) {
+        // A store failure (no platform binding in a test, for instance) must
+        // never break push handling; nothing is replayed.
+        return;
+      }
+      if (pending.isEmpty) return;
+      for (final callId in pending.keys) {
+        final receipts = pending[callId]!;
+        final hasIncoming = receipts.any(
+          (receipt) =>
+              receipt.messageKind ==
+              TelnyxV2PushVocabulary.messageKindIncomingCall,
+        );
+        // Adopt the background isolate's push id before any delivery is
+        // resolved: resolving first would mint a fresh id that adoption can
+        // no longer replace, splitting one delivery across two push ids.
+        for (final receipt in receipts) {
+          _adoptReceiptPushId(receipt);
+        }
+        final delivery = _deliveryFor(
+          voiceSdkId: receipts.first.voiceSdkId,
+          callId: callId,
+          messageKind: hasIncoming
+              ? TelnyxV2PushVocabulary.messageKindIncomingCall
+              : receipts.first.messageKind,
+        );
+        if (delivery == null) continue;
+        final incomingPushId = await _incomingPushIdForCleanupReceipts(
+          callId,
+          receipts,
+        );
+        for (final receipt in receipts) {
+          if (_replayableReceipt(receipt)) {
+            _replayPendingPushReceipt(
+              receipt,
+              delivery,
+              incomingPushId: incomingPushId,
+            );
+          }
+        }
+      }
+    } finally {
+      _flushingPendingReceipts = false;
+    }
   }
 
   /// Clears the push metadata for the client
   static void clearPushMetaData() {
     PreferencesStorage.saveMetadata('');
+  }
+
+  /// Consumes the stored push handoff when it belongs to [callId], or holds
+  /// no call id at all; a stored handoff for a different call is kept. A
+  /// decline consumes the handoff for that delivery only, so a later launch
+  /// cannot re-handle the already-declined call while another call's pending
+  /// accept intent survives.
+  static Future<bool> clearPushMetaDataForCall(String? callId) async {
+    final stored = await PreferencesStorage.getMetaData();
+    if (stored == null) return false;
+    final storedCallId = stored['call_id'];
+    final matches = callId == null ||
+        callId.isEmpty ||
+        storedCallId == null ||
+        storedCallId == callId;
+    if (!matches) {
+      PreferencesStorage.saveMetadata(jsonEncode(stored));
+      return false;
+    }
+    PreferencesStorage.saveMetadata('');
+    return true;
   }
 
   /// Create a socket connection for
@@ -1985,7 +3407,7 @@ class TelnyxClient {
     if (!_prepareForConnection()) return;
     final connectionGeneration = _connectionGeneration;
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient._connectWithCallBack: Called. PushMetaData: ${pushMetaData?.toJson()}',
     );
     if (pushMetaData != null) {
@@ -2000,23 +3422,25 @@ class TelnyxClient {
       if (voiceSdkId != null) {
         txSocket.hostAddress =
             '${_serverConfiguration.socketUrl}?voice_sdk_id=$voiceSdkId';
-        GlobalLogger().i(
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
           'TelnyxClient._connectWithCallBack: connecting to WebSocket with reconnect routing',
         );
       } else {
         txSocket.hostAddress = _serverConfiguration.socketUrl;
-        GlobalLogger().i(
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
           'TelnyxClient._connectWithCallBack: connecting to WebSocket $_serverConfiguration.socketUrl',
         );
       }
+      _wireSocketFailureReporting();
       txSocket
+        ..callReportV2Owner = callReportV2Owner
         ..onOpen = () {
           if (!_isActiveConnectionGeneration(connectionGeneration)) {
             return;
           }
           _closed = false;
           _updateConnectionState(true);
-          GlobalLogger().i(
+          GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
             'TelnyxClient._connectWithCallBack (via _onOpen): Web Socket is now connected',
           );
           _onOpen();
@@ -2028,7 +3452,9 @@ class TelnyxClient {
         }
         ..onClose = (int closeCode, String closeReason) {
           if (!_isActiveConnectionGeneration(connectionGeneration)) return;
-          GlobalLogger().i('Closed [$closeCode, $closeReason]!');
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('Closed [$closeCode, $closeReason]!');
           _updateConnectionState(false);
           final wasClean = WebSocketUtils.isCleanClose(closeCode, closeReason);
           _onClose(wasClean, closeCode, closeReason);
@@ -2039,9 +3465,13 @@ class TelnyxClient {
         }
         ..connect();
     } catch (e, string) {
-      GlobalLogger().e('${e.toString()} :: $string');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).e('${e.toString()} :: $string');
       _updateConnectionState(false);
-      GlobalLogger().e('WebSocket $_serverConfiguration.socketUrl error: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).e('WebSocket $_serverConfiguration.socketUrl error: $e');
     }
   }
 
@@ -2061,10 +3491,12 @@ class TelnyxClient {
     // reconnect-identity query (VSDK-1319 review): the routing param stays
     // on the URL itself, never in reports or logs.
     _socketHost = _logSafeHostAddress(hostAddress);
-    GlobalLogger().i(
-      'connecting to WebSocket ${_logSafeHostAddress(hostAddress)}',
-    );
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('connecting to WebSocket ${_logSafeHostAddress(hostAddress)}');
+    _wireSocketFailureReporting();
     txSocket
+      ..callReportV2Owner = callReportV2Owner
       ..onOpen = () {
         if (!_isActiveConnectionGeneration(connectionGeneration)) {
           return;
@@ -2073,8 +3505,10 @@ class TelnyxClient {
         _updateConnectionState(true);
         _isRegionFallbackAttempt =
             false; // Reset fallback flag on successful connection
-        GlobalLogger().i('$onOpenLogTag (via _onOpen): Web Socket is now '
-            'connected');
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
+          '$onOpenLogTag (via _onOpen): Web Socket is now '
+          'connected',
+        );
         latencyTracker.markRegistrationMilestone(
           LatencyTracker.milestoneSocketConnected,
         );
@@ -2087,7 +3521,9 @@ class TelnyxClient {
       }
       ..onClose = (int closeCode, String closeReason) {
         if (!_isActiveConnectionGeneration(connectionGeneration)) return;
-        GlobalLogger().i('Closed [$closeCode, $closeReason]!');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Closed [$closeCode, $closeReason]!');
         if (updateStateOnClose) {
           _updateConnectionState(false);
         }
@@ -2109,6 +3545,7 @@ class TelnyxClient {
     // Store current config for potential fallback
     _currentConfig = tokenConfig;
     _applyStructuredConfig(tokenConfig);
+    _reportV2ConnectStarted(tokenConfig);
     // Auto-load the cold-start recovery marker so reattach can fire after REGED
     // without the app calling readRecoveryMarkerAtStartup manually (VSDK-418).
     unawaited(_ensureStartupRecoveryMarkerLoaded());
@@ -2119,7 +3556,9 @@ class TelnyxClient {
     // First check if there is a custom logger set within the config - if so, we set it here
     _logger = tokenConfig.customLogger ?? DefaultLogger();
     GlobalLogger.logger = _logger;
-    GlobalLogger().i('TelnyxClient.connectWithToken: Attempting to connect.');
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('TelnyxClient.connectWithToken: Attempting to connect.');
 
     // Now that a logger is set, we can set the log level
     _logger
@@ -2155,9 +3594,11 @@ class TelnyxClient {
           updateStateOnClose: true,
         );
       } catch (e) {
-        GlobalLogger().e(e.toString());
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).e(e.toString());
         _updateConnectionState(false);
-        GlobalLogger().e('WebSocket $_serverConfiguration.socketUrl error: $e');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('WebSocket $_serverConfiguration.socketUrl error: $e');
         // Structured WebSocket connect failure (VSDK-415).
         emitStructuredErrorCode(
           TelnyxErrorCodes.webSocketConnectionFailed,
@@ -2175,6 +3616,7 @@ class TelnyxClient {
     // Store current config for potential fallback
     _currentConfig = credentialConfig;
     _applyStructuredConfig(credentialConfig);
+    _reportV2ConnectStarted(credentialConfig);
     // Auto-load the cold-start recovery marker so reattach can fire after REGED
     // without the app calling readRecoveryMarkerAtStartup manually (VSDK-418).
     unawaited(_ensureStartupRecoveryMarkerLoaded());
@@ -2186,9 +3628,9 @@ class TelnyxClient {
     // Use custom logger if provided or fallback to default.
     _logger = credentialConfig.customLogger ?? DefaultLogger();
     GlobalLogger.logger = _logger;
-    GlobalLogger().i(
-      'TelnyxClient.connectWithCredential: Attempting to connect.',
-    );
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('TelnyxClient.connectWithCredential: Attempting to connect.');
 
     // Now that a logger is set, we can set the log level
     _logger
@@ -2220,9 +3662,11 @@ class TelnyxClient {
           updateStateOnClose: false,
         );
       } catch (e) {
-        GlobalLogger().e(e.toString());
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).e(e.toString());
         _updateConnectionState(false);
-        GlobalLogger().e('WebSocket $_serverConfiguration.socketUrl error: $e');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('WebSocket $_serverConfiguration.socketUrl error: $e');
         // Structured WebSocket connect failure (VSDK-415).
         emitStructuredErrorCode(
           TelnyxErrorCodes.webSocketConnectionFailed,
@@ -2238,11 +3682,11 @@ class TelnyxClient {
 
   /// Connects to the WebSocket with a previously provided [Config]
   void connect() {
-    GlobalLogger().i('connect()');
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i('connect()');
     if (isConnected()) {
-      GlobalLogger().i(
-        'WebSocket $_serverConfiguration.socketUrl is already connected',
-      );
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('WebSocket $_serverConfiguration.socketUrl is already connected');
       return;
     }
     if (!_prepareForConnection()) return;
@@ -2255,7 +3699,9 @@ class TelnyxClient {
       _applyStructuredConfig(_currentConfig!);
     }
 
-    GlobalLogger().i('connecting to WebSocket $_serverConfiguration.socketUrl');
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('connecting to WebSocket $_serverConfiguration.socketUrl');
     try {
       if (_pushMetaData != null) {
         // voice_sdk_id stays on the URL for proxy routing (VSDK-1319 review)
@@ -2263,21 +3709,27 @@ class TelnyxClient {
         // out of collected logs and call reports.
         txSocket.hostAddress =
             '${_serverConfiguration.socketUrl}?voice_sdk_id=${_pushMetaData?.voiceSdkId}';
-        GlobalLogger().i('connecting to WebSocket with reconnect routing');
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
+          'connecting to WebSocket with reconnect routing',
+        );
       } else {
         txSocket.hostAddress = _serverConfiguration.socketUrl;
-        GlobalLogger().i(
-          'connecting to WebSocket $_serverConfiguration.socketUrl',
-        );
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('connecting to WebSocket $_serverConfiguration.socketUrl');
       }
+      _wireSocketFailureReporting();
       txSocket
+        ..callReportV2Owner = callReportV2Owner
         ..onOpen = () {
           if (!_isActiveConnectionGeneration(connectionGeneration)) {
             return;
           }
           _closed = false;
           _updateConnectionState(true);
-          GlobalLogger().i('Web Socket is now connected');
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('Web Socket is now connected');
           _onOpen();
         }
         ..onMessage = (dynamic data) {
@@ -2286,7 +3738,9 @@ class TelnyxClient {
         }
         ..onClose = (int closeCode, String closeReason) {
           if (!_isActiveConnectionGeneration(connectionGeneration)) return;
-          GlobalLogger().i('Closed [$closeCode, $closeReason]!');
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).i('Closed [$closeCode, $closeReason]!');
           _updateConnectionState(false);
           final bool wasClean = WebSocketUtils.isCleanClose(
             closeCode,
@@ -2300,9 +3754,11 @@ class TelnyxClient {
         }
         ..connect();
     } catch (e) {
-      GlobalLogger().e(e.toString());
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).e(e.toString());
       _updateConnectionState(false);
-      GlobalLogger().e('WebSocket $_serverConfiguration.socketUrl error: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).e('WebSocket $_serverConfiguration.socketUrl error: $e');
     }
   }
 
@@ -2324,7 +3780,7 @@ class TelnyxClient {
       onConnectionStateChanged?.call(_connectionStatus);
     }
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Reconnecting to socket (autoReconnect: $_autoReconnectLogin, retryCount: $_connectRetryCounter)',
     );
 
@@ -2344,29 +3800,29 @@ class TelnyxClient {
         ? Constants.reconnectTimer * (1 << (_connectRetryCounter - 1))
         : 1000;
 
-    _scheduleConnectionTimer(
-      Duration(milliseconds: delayMs),
-      () {
-        if (_storedCredentialConfig != null) {
-          GlobalLogger().i('Reconnecting with credential config');
-          connectWithCredential(_storedCredentialConfig!);
-        } else if (_storedTokenConfig != null) {
-          GlobalLogger().i('Reconnecting with token config');
-          connectWithToken(_storedTokenConfig!);
-        } else {
-          GlobalLogger().e(
-            'No stored configuration available for socket reconnection',
-          );
-          final error = TelnyxSocketError(
-            errorCode: TelnyxErrorConstants.gatewayFailedErrorCode,
-            errorMessage:
-                'No stored configuration available for socket reconnection',
-          );
-          onSocketErrorReceived(error);
-        }
-      },
-      generation: connectionGeneration,
-    );
+    _scheduleConnectionTimer(Duration(milliseconds: delayMs), () {
+      if (_storedCredentialConfig != null) {
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Reconnecting with credential config');
+        connectWithCredential(_storedCredentialConfig!);
+      } else if (_storedTokenConfig != null) {
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Reconnecting with token config');
+        connectWithToken(_storedTokenConfig!);
+      } else {
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('No stored configuration available for socket reconnection');
+        final error = TelnyxSocketError(
+          errorCode: TelnyxErrorConstants.gatewayFailedErrorCode,
+          errorMessage:
+              'No stored configuration available for socket reconnection',
+        );
+        onSocketErrorReceived(error);
+      }
+    }, generation: connectionGeneration);
   }
 
   /// The current instance of [Call] associated with this client. Can be used
@@ -2390,7 +3846,7 @@ class TelnyxClient {
   }
 
   void _callEnded() {
-    GlobalLogger().i('Call Ended');
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i('Call Ended');
     _call = null;
   }
 
@@ -2408,14 +3864,11 @@ class TelnyxClient {
       sessid,
       _ringtonePath,
       _ringBackpath,
-      callHandler = CallHandler(
-        (state) {
-          GlobalLogger().i(
-            'Call state not overridden :Call State Changed to $state',
-          );
-        },
-        null,
-      ),
+      callHandler = CallHandler((state) {
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Call state not overridden :Call State Changed to $state');
+      }, null),
       // Pass null initially
       _callEnded,
       _debug,
@@ -2433,6 +3886,7 @@ class TelnyxClient {
   /// May return a [TelnyxSocketError] in the case of an authentication error
   @Deprecated('Use connectWithCredential(..) instead')
   void credentialLogin(CredentialConfig config) {
+    _announcePushRegistration(config);
     _storedCredentialConfig = config;
     // Only start registration tracking if not already started by connectWithCredential
     if (!latencyTracker.isTrackingRegistration) {
@@ -2453,7 +3907,10 @@ class TelnyxClient {
 
   /// Body of the deprecated [credentialLogin]. Kept as a private async helper
   /// so the reconnect-identity checks (VSDK-1197) can be awaited without
-  /// changing the deprecated public API's `void` signature.
+  /// changing the deprecated public API's `void` signature. The V2 transport
+  /// configure runs here (not in [credentialLogin]) because nextLogin must be
+  /// announced BEFORE the configure that emits login_started, and the resume
+  /// decision needs the reattach check computed below.
   Future<void> _doCredentialLogin(
       CredentialConfig config, int connectionGeneration) async {
     latencyTracker.markRegistrationMilestone(LatencyTracker.milestoneLoginSent);
@@ -2534,6 +3991,7 @@ class TelnyxClient {
     }
 
     final loginParams = LoginParams(
+      sdkInstanceId: callReportV2Owner.sdkInstanceId,
       login: user,
       passwd: password,
       loginParams: reattach ? {'attach_call': 'true'} : null,
@@ -2551,6 +4009,12 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
+    // JS login_started: nextLogin is announced BEFORE the configure call
+    // that emits login_started (KMP API C3), with the rpc id of the frame
+    // that is about to be sent.
+    callReportV2Owner
+      ..nextLogin(reattach ? sessid : null, uuid)
+      ..configureSip(config.sipUser, config.sipPassword);
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
@@ -2578,6 +4042,7 @@ class TelnyxClient {
   /// May return a [TelnyxSocketError] in the case of an authentication error
   @Deprecated('Use connectWithToken(..) instead')
   void tokenLogin(TokenConfig config) {
+    _announcePushRegistration(config);
     _storedTokenConfig = config;
     // Only start registration tracking if not already started by connectWithToken
     if (!latencyTracker.isTrackingRegistration) {
@@ -2595,7 +4060,10 @@ class TelnyxClient {
 
   /// Body of the deprecated [tokenLogin]. Kept as a private async helper
   /// so the reconnect-identity checks (VSDK-1197) can be awaited without
-  /// changing the deprecated public API's `void` signature.
+  /// changing the deprecated public API's `void` signature. The V2 transport
+  /// configure runs here (not in [tokenLogin]) because nextLogin must be
+  /// announced BEFORE the configure that emits login_started, and the resume
+  /// decision needs the reattach check computed below.
   Future<void> _doTokenLogin(
       TokenConfig config, int connectionGeneration) async {
     latencyTracker.markRegistrationMilestone(LatencyTracker.milestoneLoginSent);
@@ -2679,6 +4147,7 @@ class TelnyxClient {
     }
 
     final loginParams = LoginParams(
+      sdkInstanceId: callReportV2Owner.sdkInstanceId,
       loginToken: token,
       loginParams: reattach ? {'attach_call': 'true'} : null,
       userVariables: notificationParams,
@@ -2695,8 +4164,15 @@ class TelnyxClient {
     );
 
     final String jsonLoginMessage = jsonEncode(loginMessage);
-    GlobalLogger()
-        .i(LogRedactor.redact('Token Login Message $jsonLoginMessage'));
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i(LogRedactor.redact('Token Login Message $jsonLoginMessage'));
+    // JS login_started: nextLogin is announced BEFORE the configure call
+    // that emits login_started (KMP API C3), with the rpc id of the frame
+    // that is about to be sent.
+    callReportV2Owner
+      ..nextLogin(reattach ? sessid : null, uuid)
+      ..configureToken(config.sipToken);
     if (isConnected()) {
       txSocket.send(jsonLoginMessage);
     } else {
@@ -2766,8 +4242,9 @@ class TelnyxClient {
       }
     } catch (e) {
       // Not a valid JWT — skip silently.
-      GlobalLogger()
-          .d('login_token is not a decodable JWT, skipping expiry check: $e');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).d('login_token is not a decodable JWT, skipping expiry check: $e');
     }
   }
 
@@ -2810,12 +4287,21 @@ class TelnyxClient {
     bool reconnection = false,
     LogLevel logLevel = LogLevel.none,
   }) async {
+    final uuid = const Uuid().v4();
+    // nextLogin precedes configureAnonymous because login_started is
+    // emitted BY the configure call (KMP API C3); the same rpc id travels
+    // on the anonymous login frame.
+    callReportV2Owner.nextLogin(null, uuid);
+    callReportV2Owner
+      ..configureAnonymous(
+        targetType: targetType,
+        targetId: targetId,
+      )
+      ..connectCalled();
     // Validate conversationId if provided
     if (conversationId != null && conversationId.trim().isEmpty) {
       throw ArgumentError('conversationId cannot be empty when provided');
     }
-
-    final uuid = const Uuid().v4();
 
     setLogLevel(logLevel);
 
@@ -2855,7 +4341,9 @@ class TelnyxClient {
     );
 
     final String jsonAnonymousLoginMessage = jsonEncode(anonymousLoginMessage);
-    GlobalLogger().i('Anonymous Login Message $jsonAnonymousLoginMessage');
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('Anonymous Login Message $jsonAnonymousLoginMessage');
 
     if (isConnected()) {
       txSocket.send(jsonAnonymousLoginMessage);
@@ -2897,7 +4385,7 @@ class TelnyxClient {
       final String jsonDisablePushMessage = jsonEncode(disablePushMessage);
       txSocket.send(jsonDisablePushMessage);
     } else {
-      GlobalLogger().e(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).e(
         'No user or associated notification token found - we cannot disable push notifications',
       );
     }
@@ -2943,11 +4431,18 @@ class TelnyxClient {
       ..sessionCallerName = callerName
       ..sessionCallerNumber = callerNumber
       ..sessionDestinationNumber = destinationNumber
-      ..sessionClientState = clientState;
-    customHeaders = customHeaders;
+      ..sessionClientState = clientState
+      ..customHeaders = Map.from(customHeaders)
+      ..reportingPreferredCodecs = preferredCodecs
+      ..reportingCustomHeaders = Map.from(customHeaders);
+    inviteCall.reportingTrickleIce = useTrickleIce;
+    inviteCall.reportingMutedMicOnStart = mutedMicOnStart;
+    inviteCall.reportingDebug = debug;
     inviteCall.callId = const Uuid().v4();
     final base64State = base64.encode(utf8.encode(clientState));
     updateCall(inviteCall);
+    // The outbound call's SIP identity is known from creation.
+    inviteCall.reportV2Identifiers();
 
     // Start latency tracking for outbound call
     latencyTracker.startCallTracking(
@@ -3012,6 +4507,9 @@ class TelnyxClient {
     } //play ringback tone
     inviteCall.playAudio(_ringBackpath);
     inviteCall.callHandler.changeState(CallState.newCall);
+    // JS parity: the call is `requesting` from the moment the invite is
+    // sent (the state itself is not part of the public state machine).
+    inviteCall.callReportV2Binding?.wireState(V2CallState.requesting);
 
     // Register the outbound call with CallManager and set as current.
     callManager
@@ -3075,14 +4573,25 @@ class TelnyxClient {
     );
     if (answeredDeviceToken != resolvedAnsweredDeviceToken &&
         resolvedAnsweredDeviceToken != null) {
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'TelnyxClient.acceptCall: pushWhenActive enabled, '
         'auto-populated answeredDeviceToken from stored config',
       );
     }
     answeredDeviceToken = resolvedAnsweredDeviceToken;
 
-    final Call answerCall = getCallOrNull(invite.callID!) ?? _createCall()
+    _observeSdkCallAction('answer', callId: invite.callID);
+
+    final Call answerCall = getCallOrNull(invite.callID!) ?? _createCall();
+    if (identical(answerCall.callId, null)) {
+      answerCall
+        ..reportingCallerName = invite.callerIdName
+        ..reportingCallerNumber = invite.callerIdNumber
+        ..reportingDestinationNumber = invite.calleeIdNumber;
+    }
+    answerCall
+      ..reportingMutedMicOnStart = mutedMicOnStart
+      ..reportingDebug = debug
       ..callId = invite.callID
       ..sessionCallerName = callerName
       ..sessionCallerNumber = callerNumber
@@ -3096,6 +4605,11 @@ class TelnyxClient {
       ..telnyxLegId ??= invite.telnyxLegId
       ..resolvedDatacenter ??= invite.variables?.freeSWITCHSwitchname ??
           invite.variables?.freeSWITCHHostname;
+
+    // JS parity: the accept began (the call rings) and the signaling
+    // identifiers the invite carried are now known.
+    answerCall.callReportV2Binding?.answering();
+    answerCall.reportV2Identifiers();
 
     // Start latency tracking for inbound call
     latencyTracker
@@ -3187,10 +4701,14 @@ class TelnyxClient {
   /// Provides the current [Call] instance associated with the [callId] otherwise returns null
   Call? getCallOrNull(String callId) {
     if (calls.containsKey(callId)) {
-      GlobalLogger().d('Invite Call found');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).d('Invite Call found');
       return calls[callId];
     }
-    GlobalLogger().d('Invite Call not found');
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).d('Invite Call not found');
     return null;
   }
 
@@ -3312,10 +4830,13 @@ class TelnyxClient {
   void rejectCall(String callId) {
     final call = calls[callId];
     if (call == null) {
-      GlobalLogger().w('rejectCall: Call not found for ID: $callId');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).w('rejectCall: Call not found for ID: $callId');
       return;
     }
-    call.endCall();
+    _observeSdkCallAction('decline', callId: callId);
+    call.endCall(reportSdkCallAction: false);
     callManager.onIncomingCallRejected(callId);
   }
 
@@ -3324,6 +4845,7 @@ class TelnyxClient {
   /// This method logs the user out and terminates the WebSocket connection.
   /// The [closeCallback] is invoked when the disconnection is complete.
   void disconnectWithCallBack(OnCloseCallback? closeCallback) {
+    callReportV2Owner.suspendTelemetry();
     _invalidateConnectionGeneration();
     _invalidateGatewayResponseTimer();
     _resetGatewayCounters();
@@ -3337,7 +4859,7 @@ class TelnyxClient {
     _reattachRecovery = false;
     _pushMetaData = null;
     clearPushMetaData();
-    GlobalLogger().i('disconnect()');
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i('disconnect()');
     // Explicit user disconnect/logout clears all persisted recovery data
     // (VSDK-418) and stops the signaling-health monitor (VSDK-416).
     _explicitDisconnectInProgress = true;
@@ -3345,7 +4867,9 @@ class TelnyxClient {
     _clearTokenExpiryTimer();
     unawaited(_clearPersistedRecovery(_recoveryEpoch));
     if (_closed) {
-      GlobalLogger().i('WebSocket is already closed');
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('WebSocket is already closed');
       closeCallback?.call(0, 'Client send disconnect');
       return;
     }
@@ -3364,6 +4888,15 @@ class TelnyxClient {
 
   /// Closes the socket connection, effectively logging the user out.
   void disconnect() {
+    callReportV2Owner.suspendTelemetry();
+    final pendingAttachment = _activePushAttachment;
+    if (pendingAttachment != null) {
+      _observePushAttachmentResult(
+        delivery: pendingAttachment,
+        outcome: 'cancelled',
+        reason: 'explicit_disconnect',
+      );
+    }
     _invalidateConnectionGeneration();
     _invalidateGatewayResponseTimer();
     _resetGatewayCounters();
@@ -3377,7 +4910,7 @@ class TelnyxClient {
     _reattachRecovery = false;
     _pushMetaData = null;
     clearPushMetaData();
-    GlobalLogger().i('disconnect()');
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i('disconnect()');
     // Explicit user disconnect/logout clears all persisted recovery data
     // (VSDK-418) and stops the signaling-health monitor (VSDK-416).
     _explicitDisconnectInProgress = true;
@@ -3394,9 +4927,518 @@ class TelnyxClient {
     _closeSocketSafely();
   }
 
+  // ===========================================================================
+  // Optional native-push reporting hooks (Call Report V2)
+  // ===========================================================================
+
+  /// Resolves a host-provided ui owner to a wire-safe value and keeps the
+  /// original in `extra.ui_owner_detail` when it had to be collapsed. The
+  /// shared protobuf vocabulary only knows `telnyx_common`, `host_app` and
+  /// `system_callkit`; a host surface presented through its own plugin (for
+  /// example `flutter_callkit_incoming`) is owned by the host app.
+  static (String, Map<String, Object?>?) _resolveUiOwnerExtras(
+    String uiOwner,
+    Map<String, Object?>? extra,
+  ) {
+    final resolved = TelnyxV2PushVocabulary.resolveUiOwner(uiOwner);
+    if (resolved == uiOwner) return (uiOwner, extra);
+    return (
+      TelnyxV2PushVocabulary.uiOwnerHostApp,
+      <String, Object?>{
+        ...?extra,
+        TelnyxV2PushVocabulary.extraUiOwnerDetail: uiOwner,
+      },
+    );
+  }
+
+  /// Reports a push payload handed over by a genuine OS delivery callback.
+  ///
+  /// Only an OS delivery callback (PushKit delegate on iOS, the FCM service
+  /// callback on Android) may observe a push as `received`; the SDK itself
+  /// observes its own forwarding as `processing_started`. Call this when your
+  /// app first sees the push payload, before it is forwarded to the SDK.
+  ///
+  /// - [source]: where the payload was received. Use [PushObservationSource.osCallback]
+  ///   for PushKit/CallKit-delivered payloads and
+  ///   [PushObservationSource.fcmCallback] for FCM-delivered ones.
+  /// - [voiceSdkId], [callId]: correlation keys from the push metadata. The
+  ///   SDK keeps one stable `telnyx_telemetry_push_id` per delivery for the
+  ///   keys it sees; observations with neither key are reported without a
+  ///   push context rather than a fabricated one.
+  /// - [messageKind]: what the push appears to be about, for example
+  ///   `'incoming_call'`. Unknown kinds stay null.
+  /// - [provider]: the delivery service, `'fcm'` or `'apns'`, only when your
+  ///   app knows it. Unset values are omitted from the observation.
+  /// - [appState]: the app state at receipt (`'foreground'` / `'background'`)
+  ///   when the app can tell; omit otherwise.
+  /// - [extra]: additional safe, unmodeled facts as a JSON object. Never raw
+  ///   push payloads, tokens, credentials or caller PII.
+  Future<void> reportPushNotificationReceived({
+    required PushObservationSource source,
+    String? voiceSdkId,
+    String? callId,
+    String? messageKind,
+    String? provider,
+    String? channel,
+    String? appState,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: messageKind,
+      provider: provider,
+      channel: channel,
+      extra: extra,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.pushNotification(
+        stage: TelnyxV2PushVocabulary.stageReceived,
+        observationSource: source == PushObservationSource.fcmCallback
+            ? TelnyxV2PushVocabulary.sourceFcmCallback
+            : TelnyxV2PushVocabulary.sourceOsCallback,
+        push: push,
+        appState: appState,
+        extra: mergedExtra,
+      ),
+    );
+  }
+
+  /// Reports that a call notification surface was configured, and what it
+  /// instruments. A capability statement, never proof a notification exists.
+  ///
+  /// - [receipt], [presentation], [actions], [dismissal]: declared
+  ///   instrumentation coverage per observation point (`'instrumented'`,
+  ///   `'host_reported'`, `'unavailable'`, `'unknown'`). Values the host does
+  ///   not declare stay unset.
+  void reportCallNotificationConfigured({
+    required String surface,
+    required String uiOwner,
+    required String receipt,
+    required String presentation,
+    required String actions,
+    required String dismissal,
+    Map<String, Object?>? extra,
+  }) {
+    final (owner, ownerExtras) = _resolveUiOwnerExtras(uiOwner, extra);
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.callNotification(
+        stage: TelnyxV2PushVocabulary.stageConfigured,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        surface: surface,
+        uiOwner: owner,
+        instrumentation: TelnyxV2NotificationInstrumentation(
+          receipt: receipt,
+          presentation: presentation,
+          actions: actions,
+          dismissal: dismissal,
+        ),
+        extra: ownerExtras,
+      ),
+    );
+  }
+
+  /// Reports that presenting a call notification was requested through a
+  /// notification surface the app owns (CallKit incoming-call report,
+  /// notification show, or a custom UI).
+  ///
+  /// - [surface]: the surface identifier, e.g. `'ios_callkit'`,
+  ///   `'android_notification'` or a host-defined value.
+  /// - [uiOwner]: who owns that surface, e.g. `'system_callkit'`,
+  ///   `'host_app'`, or the presenting plugin/library.
+  /// - [observationSource]: where the observation was made, e.g.
+  ///   `'notification_api'`, `'callkit_api'`, `'host_ui'`. Defaults to
+  ///   `'notification_api'`.
+  /// - [voiceSdkId], [callId]: correlation keys from the push metadata when
+  ///   the presentation is tied to one delivery.
+  Future<void> reportCallNotificationPresentationRequested({
+    required String surface,
+    required String uiOwner,
+    String observationSource = TelnyxV2PushVocabulary.sourceNotificationApi,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (owner, ownerExtras) = _resolveUiOwnerExtras(uiOwner, extra);
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: null,
+      extra: ownerExtras,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.callNotification(
+        stage: TelnyxV2PushVocabulary.stagePresentationRequested,
+        observationSource: observationSource,
+        surface: surface,
+        uiOwner: owner,
+        push: push,
+        extra: mergedExtra,
+      ),
+    );
+  }
+
+  /// Reports the result of the presentation API. The API result is not proof
+  /// that anything was visible. Omit this hook when the platform offers no
+  /// result the app can honestly observe.
+  Future<void> reportCallNotificationPresentationResult({
+    required String surface,
+    required String uiOwner,
+    required bool succeeded,
+    String observationSource = TelnyxV2PushVocabulary.sourceNotificationApi,
+    String? reason,
+    double? durationMs,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (owner, ownerExtras) = _resolveUiOwnerExtras(uiOwner, extra);
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: null,
+      extra: ownerExtras,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.callNotification(
+        stage: TelnyxV2PushVocabulary.stagePresentationResult,
+        observationSource: observationSource,
+        surface: surface,
+        uiOwner: owner,
+        outcome: succeeded
+            ? TelnyxV2PushVocabulary.outcomeSucceeded
+            : TelnyxV2PushVocabulary.outcomeFailed,
+        reason: reason,
+        durationMs: durationMs,
+        push: push,
+        extra: mergedExtra,
+      ),
+    );
+  }
+
+  /// Reports an explicitly observed interaction on a notification surface
+  /// (an answer/decline/end/open gesture delivered by the surface). This is
+  /// not proof of a human tap, and a CallKit action is not a notification
+  /// dismissal.
+  ///
+  /// - [action]: `'answer'`, `'decline'`, `'end'`, `'open'`, `'custom'` or a
+  ///   host-defined value.
+  /// - [actionId]: a stable, bounded surface action identifier; never raw
+  ///   notification content.
+  Future<void> reportCallNotificationAction({
+    required String action,
+    required String surface,
+    required String uiOwner,
+    String? actionId,
+    String observationSource = TelnyxV2PushVocabulary.sourceHostUi,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (owner, ownerExtras) = _resolveUiOwnerExtras(uiOwner, extra);
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: null,
+      extra: ownerExtras,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.callNotification(
+        stage: TelnyxV2PushVocabulary.stageAction,
+        observationSource: observationSource,
+        surface: surface,
+        uiOwner: owner,
+        action: action,
+        actionId: actionId,
+        push: push,
+        extra: mergedExtra,
+      ),
+      call: calls[callId]?.callReportV2Binding,
+    );
+  }
+
+  /// Reports a removal request made to a platform notification API — for
+  /// example dismissing the incoming-call notification when a call is marked
+  /// missed. A removal request is not confirmed UI removal.
+  Future<void> reportCallNotificationRemovalRequested({
+    required String surface,
+    required String uiOwner,
+    String? reason,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (owner, ownerExtras) = _resolveUiOwnerExtras(uiOwner, extra);
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: null,
+      extra: ownerExtras,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.callNotification(
+        stage: TelnyxV2PushVocabulary.stageRemovalRequested,
+        observationSource: TelnyxV2PushVocabulary.sourceNotificationApi,
+        surface: surface,
+        uiOwner: owner,
+        reason: reason,
+        push: push,
+        extra: mergedExtra,
+      ),
+    );
+  }
+
+  /// Reports an answer/decline/end requested through the host's own UI or
+  /// bridge. The SDK also reports its own boundary requests
+  /// ([TelnyxClient.acceptCall], decline-from-push) with
+  /// `interaction_source: 'sdk_api'`; hosts that want their gesture counted
+  /// call this hook with `interaction_source: 'host_ui'`.
+  Future<void> reportCallAction({
+    required String action,
+    String interactionSource = TelnyxV2PushVocabulary.interactionHostUi,
+    String observationSource = TelnyxV2PushVocabulary.sourceHostUi,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: null,
+      extra: extra,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.callAction(
+        action: action,
+        observationSource: observationSource,
+        push: push,
+        interactionSource: interactionSource,
+        extra: mergedExtra,
+      ),
+      call: calls[callId]?.callReportV2Binding,
+    );
+  }
+
+  /// Reports that a CallKit action completed, fulfilled or failed. This says
+  /// nothing about whether the call connected. Observation kind
+  /// `callkit_action_completed`; the resulting call state arrives through the
+  /// normal call events.
+  Future<void> reportCallkitActionCompleted({
+    required String action,
+    required bool fulfilled,
+    String? reason,
+    double? durationMs,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final (push, mergedExtra) = await _completeReportedPushContext(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind: null,
+      extra: extra,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.pushDiagnostic(
+        kind: TelnyxV2PushVocabulary.diagnosticCallkitActionCompleted,
+        observationSource: TelnyxV2PushVocabulary.sourceCallkitApi,
+        outcome: fulfilled
+            ? TelnyxV2PushVocabulary.outcomeFulfilled
+            : TelnyxV2PushVocabulary.outcomeFailed,
+        action: action,
+        reason: reason,
+        durationMs: durationMs,
+        push: push,
+        extra: mergedExtra,
+      ),
+    );
+  }
+
+  /// Reports a platform-specific push diagnostic the host genuinely observed,
+  /// e.g. kind `'pushkit_handler_completed'` (the PushKit completion handler
+  /// ran) or `'fcm_messages_deleted'` (FCM `onDeletedMessages` fired; no push
+  /// correlation is ever attached to that kind). Unset observations stay
+  /// unset; nothing is invented.
+  Future<void> reportPushDiagnostic({
+    required String kind,
+    required String observationSource,
+    String? outcome,
+    String? reason,
+    double? durationMs,
+    String? errorCode,
+    String? action,
+    String? voiceSdkId,
+    String? callId,
+    Map<String, Object?>? extra,
+  }) async {
+    await _consumePendingPushReceiptsForCall(
+      callId: callId,
+      voiceSdkId: voiceSdkId,
+    );
+    final push = kind == TelnyxV2PushVocabulary.diagnosticFcmMessagesDeleted
+        ? null
+        : _resolveReportedPushContext(voiceSdkId, callId, null, null, null);
+    final mergedExtra = await _mergeIncomingPushExtra(
+      callId: callId,
+      push: push,
+      extra: extra,
+    );
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.pushDiagnostic(
+        kind: kind,
+        observationSource: observationSource,
+        outcome: outcome,
+        reason: reason,
+        durationMs: durationMs,
+        errorCode: errorCode,
+        action: action,
+        push: push,
+        extra: mergedExtra,
+      ),
+    );
+  }
+
+  /// Reports push credential state as the app observes it: `'token_available'`
+  /// when a usable provider token exists, `'token_unavailable'` when none was
+  /// observed, `'failed'` with a provider `reason`/`errorCode` when the
+  /// provider integration failed, or `'disabled'` when push is configured off.
+  /// Tokens, token hashes and fingerprints are never reported in any field.
+  void reportPushRegistration({
+    required String state,
+    String? provider,
+    String? outcome,
+    String? reason,
+    String? errorCode,
+    Map<String, Object?>? extra,
+  }) {
+    callReportV2Owner.pushObservation(
+      TelnyxV2Fact.pushRegistration(
+        state: state,
+        observationSource: TelnyxV2PushVocabulary.sourceSdkEntry,
+        provider: provider,
+        outcome: outcome,
+        reason: reason,
+        errorCode: errorCode,
+        extra: extra,
+      ),
+    );
+  }
+
+  TelnyxV2PushContext? _resolveReportedPushContext(
+    String? voiceSdkId,
+    String? callId,
+    String? messageKind,
+    String? provider,
+    String? channel,
+  ) {
+    final delivery = _deliveryFor(
+      voiceSdkId: voiceSdkId,
+      callId: callId,
+      messageKind:
+          messageKind ?? TelnyxV2PushVocabulary.messageKindIncomingCall,
+    );
+    if (delivery == null) return null;
+    return TelnyxV2PushContext(
+      pushId: delivery.pushId,
+      provider: provider ?? delivery.provider,
+      channel: channel ?? delivery.channel,
+      messageKind: delivery.messageKind ?? messageKind,
+    );
+  }
+
+  /// Completes one host-reported push-family observation: resolves its push
+  /// context and, when the observation belongs to a cleanup delivery
+  /// (`missed_call` / `answered_elsewhere`) with a known call id, merges the
+  /// correlated incoming delivery's push id into the extra. Existing extra
+  /// keys are never dropped, and the extra is left untouched when the
+  /// observation already carries the incoming delivery's own push id (a
+  /// removal recorded under the incoming delivery) or no mapping is known.
+  Future<(TelnyxV2PushContext?, Map<String, Object?>?)>
+      _completeReportedPushContext({
+    required String? voiceSdkId,
+    required String? callId,
+    required String? messageKind,
+    String? provider,
+    String? channel,
+    Map<String, Object?>? extra,
+  }) async {
+    final push = _resolveReportedPushContext(
+      voiceSdkId,
+      callId,
+      messageKind,
+      provider,
+      channel,
+    );
+    final mergedExtra = await _mergeIncomingPushExtra(
+      callId: callId,
+      push: push,
+      extra: extra,
+    );
+    return (push, mergedExtra);
+  }
+
+  /// The extra carrying `incoming_push_id` for one cleanup-delivery
+  /// observation, or [extra] unchanged when nothing must be added. The
+  /// observation's own push id matching the recorded incoming id — the
+  /// removal recorded under the incoming delivery — adds nothing.
+  Future<Map<String, Object?>?> _mergeIncomingPushExtra({
+    required String? callId,
+    required TelnyxV2PushContext? push,
+    Map<String, Object?>? extra,
+  }) async {
+    final kind = push?.messageKind;
+    if (kind != TelnyxV2PushVocabulary.messageKindMissedCall &&
+        kind != TelnyxV2PushVocabulary.messageKindAnsweredElsewhere) {
+      return extra;
+    }
+    if (callId == null || callId.isEmpty) return extra;
+    String? incomingPushId;
+    try {
+      incomingPushId = await IncomingPushIdStore.incomingPushIdForCall(callId);
+    } catch (_) {
+      return extra;
+    }
+    if (incomingPushId == null || incomingPushId == push?.pushId) {
+      return extra;
+    }
+    return <String, Object?>{
+      ...?extra,
+      extraIncomingPushIdKey: incomingPushId,
+    };
+  }
+
   /// Releases resources owned by this client.
   void dispose() {
     if (_disposed) return;
+    callReportV2Owner.shutdown();
 
     final shouldCloseSocket = !_closed;
     _disposed = true;
@@ -3431,20 +5473,105 @@ class TelnyxClient {
     }
   }
 
+  /// Disposes the client after giving the V2 telemetry owner a bounded window
+  /// ([telemetryFlushWait], default 3 s) to drain queued observations to the
+  /// telemetry transport. Short-lived clients (for example a push-decline temp
+  /// client inside a background isolate) otherwise have their queued facts
+  /// rejected by [dispose]'s immediate owner shutdown before the transport
+  /// ever sees them. Facts still pending after the deadline are dropped by
+  /// the owner shutdown, so this can never hang longer than the window.
+  Future<void> disposeAfterTelemetryFlush({
+    Duration telemetryFlushWait = const Duration(seconds: 3),
+  }) async {
+    await callReportV2Owner.flushShutdown(maxWait: telemetryFlushWait);
+    dispose();
+  }
+
+  /// Upper bound for awaiting a full Call Report V2 flush (drain + linger),
+  /// mirroring the native SDK's `CALL_REPORT_V2_FLUSH_TIMEOUT_MS` (t057).
+  static const Duration callReportV2FlushTimeout = Duration(milliseconds: 4000);
+
+  /// Linger after the drain so the shared telemetry runtime forwards the
+  /// handed frames before the transport is closed or the network is blocked
+  /// again: a drained queue means the records left the local queue, not that
+  /// the server received them (t057). The window is owned by the reporting
+  /// owner so the flush waits share one timing seam.
+  static const Duration callReportV2FlushLinger = CallReportV2Owner.flushLinger;
+
+  /// Waits at most [timeout] (hard cap [callReportV2FlushTimeout]) for every
+  /// locally recorded Call Report V2 frame to leave this process: first a
+  /// bounded drain of the pending queue (observations handed to the telemetry
+  /// transport), then a linger ([callReportV2FlushLinger]) so the proxy
+  /// forwards the handed frames before the transport is closed or the network
+  /// is blocked again.
+  ///
+  /// This is a drain plus linger, not an acknowledged flush: the shared
+  /// reporting runtime exposes no acknowledgement or in-flight count and the
+  /// telemetry transport carries no per-frame acks, so a returned true means
+  /// the records left the local queue and lingered, never that the server
+  /// received them. The linger runs regardless of the drain outcome so
+  /// partially handed frames still get forwarded.
+  ///
+  /// Returns promptly (true, nothing to wait for) when reporting is disabled,
+  /// the owner is shut down, the configuration is capture-only, or nothing is
+  /// pending. Best effort only; never block a call's critical path: await it
+  /// in app-scoped cleanup after the call action completed (for example
+  /// before ending a call foreground service).
+  Future<bool> awaitCallReportV2Flush({
+    Duration timeout = callReportV2FlushTimeout,
+  }) async {
+    if (!callReportV2Owner.sendsToServer) return true;
+    final boundedTimeout =
+        timeout > callReportV2FlushTimeout ? callReportV2FlushTimeout : timeout;
+    final drainBudget = boundedTimeout - callReportV2FlushLinger;
+    bool drained;
+    try {
+      drained = await callReportV2Owner.awaitDrain(
+        drainBudget < Duration.zero ? Duration.zero : drainBudget,
+      );
+    } catch (_) {
+      drained = false;
+    }
+    // The linger runs regardless of the drain outcome so partially handed
+    // frames still get forwarded.
+    await callReportV2Owner.lingerForFlush();
+    return drained;
+  }
+
   /// WebSocket Event Handlers
   void _onOpen() {
-    GlobalLogger().i(
-      'TelnyxClient._onOpen: WebSocket connected event triggered.',
-    );
+    GlobalLogger(
+      onReport: callReportV2Owner.consoleLog,
+    ).i('TelnyxClient._onOpen: WebSocket connected event triggered.');
+    // E4: after an abrupt close, cycle the native telemetry transport on the
+    // reconnect so the records queued while it was dead are flushed once
+    // connectivity returns. A first connect never cycles it.
+    if (_telemetryRefreshOnOpen) {
+      _telemetryRefreshOnOpen = false;
+      callReportV2Owner.refreshTelemetryTransport();
+    }
   }
 
   void _onClose(bool wasClean, int code, String reason) {
     if (_disposed) return;
     final connectionGeneration = _connectionGeneration;
 
-    GlobalLogger().i('WebSocket closed');
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i('WebSocket closed');
+    if (wasClean && WebSocketUtils.isTransportError(code)) {
+      // dart:io reports a transport failure (network loss) as a 1002 close,
+      // which the legacy classification counts as clean. Report it like the
+      // JS `ws.onerror` WEBSOCKET_ERROR without changing that classification
+      // (region fallback and reconnect behavior stay as they are).
+      emitStructuredErrorCode(
+        TelnyxErrorCodes.webSocketError,
+        message: 'WebSocket transport error [$code, $reason]',
+      );
+    }
     if (wasClean == false) {
-      GlobalLogger().i('WebSocket abrupt disconnection');
+      _telemetryRefreshOnOpen = true;
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('WebSocket abrupt disconnection');
       // Structured (non-fatal) WebSocket runtime error (VSDK-415).
       emitStructuredErrorCode(
         TelnyxErrorCodes.webSocketError,
@@ -3473,7 +5600,7 @@ class TelnyxClient {
         _currentConfig!.region != Region.auto &&
         _currentConfig!.fallbackOnRegionFailure &&
         !_isRegionFallbackAttempt) {
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
         'Connection failed with region ${_currentConfig!.region.value}, attempting fallback to auto region',
       );
       _isRegionFallbackAttempt = true;
@@ -3485,17 +5612,13 @@ class TelnyxClient {
       final fallbackConfig = _copyConfigWithAutoRegion(_currentConfig!);
 
       // Retry connection with the auto-region copy after a short delay.
-      _scheduleConnectionTimer(
-        const Duration(milliseconds: 1000),
-        () {
-          if (fallbackConfig is TokenConfig) {
-            connectWithToken(fallbackConfig);
-          } else if (fallbackConfig is CredentialConfig) {
-            connectWithCredential(fallbackConfig);
-          }
-        },
-        generation: connectionGeneration,
-      );
+      _scheduleConnectionTimer(const Duration(milliseconds: 1000), () {
+        if (fallbackConfig is TokenConfig) {
+          connectWithToken(fallbackConfig);
+        } else if (fallbackConfig is CredentialConfig) {
+          connectWithCredential(fallbackConfig);
+        }
+      }, generation: connectionGeneration);
     }
   }
 
@@ -3516,10 +5639,7 @@ class TelnyxClient {
   }
 
   /// Copies a [TokenConfig] preserving every field except [region].
-  TokenConfig _copyTokenConfigWithRegion(
-    TokenConfig c,
-    Region region,
-  ) {
+  TokenConfig _copyTokenConfigWithRegion(TokenConfig c, Region region) {
     return TokenConfig(
       sipToken: c.sipToken,
       sipCallerIDName: c.sipCallerIDName,
@@ -3609,17 +5729,29 @@ class TelnyxClient {
     // Every inbound WebSocket message is signaling activity.
     recoverySignaling.onInboundFrame();
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'TelnyxClient._onMessage: RAW WebSocket data received: ${data?.toString().trim()}',
     );
 
     if (data != null) {
       final messageString = data.toString().trim();
       if (messageString.isNotEmpty) {
-        GlobalLogger().i('TxSocket :: $messageString');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('TxSocket :: $messageString');
 
         try {
           final Map<String, dynamic> messageJson = jsonDecode(messageString);
+          final serverResult = messageJson['result'];
+          if (serverResult is Map && serverResult['sessid'] is String) {
+            _v2ServerSessionId = serverResult['sessid'] as String;
+            _adoptServerSessionId(serverResult);
+            callReportV2Owner.signalingContext(
+              _connectionGeneration,
+              voiceSdkId,
+              _v2ServerSessionId,
+            );
+          }
 
           if (messageJson.containsKey('error')) {
             final errorJson = jsonEncode(messageJson);
@@ -3668,16 +5800,28 @@ class TelnyxClient {
             );
 
             if (stateMessage.resultParams != null) {
+              final observedGateway =
+                  stateMessage.resultParams?.stateParams?.state;
+              if (observedGateway != null)
+                callReportV2Owner.gateway(observedGateway, source: 'result');
+              if (stateMessage.id != null &&
+                  stateMessage.id == _v2ObservedGatewayRpcId) {
+                // Observation-only reconnect poll: reported above, never
+                // touches registration, timers or errors.
+                _v2ObservedGatewayRpcId = null;
+                return;
+              }
               switch (stateMessage.resultParams?.stateParams?.state) {
                 case GatewayState.reged:
                   {
                     if (!_registered) {
-                      GlobalLogger().i(
-                        'GATEWAY REGISTERED :: ${stateMessage.toString()}',
-                      );
+                      GlobalLogger(
+                        onReport: callReportV2Owner.consoleLog,
+                      ).i('GATEWAY REGISTERED :: ${stateMessage.toString()}');
                       _invalidateGatewayResponseTimer();
                       _resetGatewayCounters();
                       gatewayState = GatewayState.reged;
+                      callReportV2Owner.clientReady();
 
                       // Complete registration latency tracking
                       latencyTracker.completeRegistrationTracking();
@@ -3686,9 +5830,9 @@ class TelnyxClient {
                       callReportId =
                           stateMessage.resultParams?.stateParams?.callReportId;
                       if (callReportId != null) {
-                        GlobalLogger().d(
-                          'CallReportId received: $callReportId',
-                        );
+                        GlobalLogger(
+                          onReport: callReportV2Owner.consoleLog,
+                        ).d('CallReportId received: $callReportId');
                       }
                       _waitingForReg = false;
                       // Capture the server-provided voice_sdk_id *before* the
@@ -3746,7 +5890,7 @@ class TelnyxClient {
                           ),
                           jsonrpc: '2.0',
                         );
-                        GlobalLogger().i(
+                        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                           'attachCallMessage :: ${attachCallMessage.toJson()}',
                         );
                         txSocket.send(jsonEncode(attachCallMessage));
@@ -3771,7 +5915,7 @@ class TelnyxClient {
                   }
                 case GatewayState.failed:
                   {
-                    GlobalLogger().i(
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                       'GATEWAY REGISTRATION FAILED :: ${stateMessage.toString()}',
                     );
                     gatewayState = GatewayState.failed;
@@ -3781,7 +5925,7 @@ class TelnyxClient {
                     if (_autoReconnectLogin &&
                         _connectRetryCounter < Constants.retryConnectTime) {
                       _connectRetryCounter++;
-                      GlobalLogger().i(
+                      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                         'Attempting reconnection :: attempt $_connectRetryCounter / ${Constants.retryConnectTime}',
                       );
                       _attemptReconnection();
@@ -3801,16 +5945,16 @@ class TelnyxClient {
                   }
                 case GatewayState.failWait:
                   {
-                    GlobalLogger().i(
-                      'GATEWAY FAIL_WAIT :: ${stateMessage.toString()}',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('GATEWAY FAIL_WAIT :: ${stateMessage.toString()}');
                     gatewayState = GatewayState.failWait;
 
                     // Attempt reconnection if autoReconnect is enabled and retry limit not reached
                     if (_autoReconnectLogin &&
                         _connectRetryCounter < Constants.retryConnectTime) {
                       _connectRetryCounter++;
-                      GlobalLogger().i(
+                      GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                         'Attempting reconnection :: attempt $_connectRetryCounter / ${Constants.retryConnectTime}',
                       );
                       _attemptReconnection();
@@ -3833,9 +5977,9 @@ class TelnyxClient {
                   }
                 case GatewayState.unreged:
                   {
-                    GlobalLogger().i(
-                      'GATEWAY UNREGED :: ${stateMessage.toString()}',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('GATEWAY UNREGED :: ${stateMessage.toString()}');
                     gatewayState = GatewayState.unreged;
                     break;
                   }
@@ -3850,22 +5994,24 @@ class TelnyxClient {
                   }
                 case GatewayState.unregister:
                   {
-                    GlobalLogger().i(
-                      'GATEWAY UNREGISTERED :: ${stateMessage.toString()}',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('GATEWAY UNREGISTERED :: ${stateMessage.toString()}');
                     gatewayState = GatewayState.unregister;
                     break;
                   }
                 case GatewayState.attached:
                   {
-                    GlobalLogger().i(
-                      'GATEWAY ATTACHED :: ${stateMessage.toString()}',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('GATEWAY ATTACHED :: ${stateMessage.toString()}');
                     break;
                   }
                 default:
                   {
-                    GlobalLogger().i('$stateMessage');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('$stateMessage');
                   }
               }
 
@@ -3879,7 +6025,8 @@ class TelnyxClient {
                   if (resultMap['action'] == 'updateMedia' &&
                       isRecoveryResponse) {
                     // Applied by the call's recovery monitor.
-                    GlobalLogger().i('Received recovery updateMedia response');
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog)
+                        .i('Received recovery updateMedia response');
                   } else if (resultMap['action'] == 'updateMedia' &&
                       recoverySignaling.ownsUpdateMediaResponse(
                         stateMessage.id,
@@ -3888,12 +6035,13 @@ class TelnyxClient {
                     // Only the answer to the recovery request's own id may
                     // touch the peer while recovery owns negotiation, and a
                     // late answer to an expired request never does.
-                    GlobalLogger().w(
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog).w(
                       'Ignoring stale updateMedia response '
                       '(id=${stateMessage.id})',
                     );
                   } else if (resultMap['action'] == 'updateMedia') {
-                    GlobalLogger().i('Received updateMedia response');
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog)
+                        .i('Received updateMedia response');
 
                     final updateMediaResponse = UpdateMediaResponse.fromJson(
                       resultMap,
@@ -3908,11 +6056,28 @@ class TelnyxClient {
                       );
                     }
                   } else {
-                    GlobalLogger().i('Not an updateMedia response');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('Not an updateMedia response');
+                    // JS parity: the gateway's answer to the invite moves the
+                    // call to `trying` (BaseCall invite reply → State.Trying).
+                    // A pre-answer attach reply is not re-reported as trying.
+                    final replyCallId = resultMap['callID'];
+                    if (replyCallId is String) {
+                      final call = calls[replyCallId];
+                      if (call != null &&
+                          !call.isReconnection &&
+                          (call.callState == CallState.newCall ||
+                              call.callState == CallState.connecting)) {
+                        call.callReportV2Binding?.wireState(V2CallState.trying);
+                      }
+                    }
                   }
                 }
               } catch (e) {
-                GlobalLogger().e('Error parsing updateMedia response: $e');
+                GlobalLogger(
+                  onReport: callReportV2Owner.consoleLog,
+                ).e('Error parsing updateMedia response: $e');
               }
             }
           } else if (messageJson.containsKey('method')) {
@@ -3924,18 +6089,27 @@ class TelnyxClient {
               // The reconnect identity is never INFO-logged (VSDK-1319
               // review); LogCollector redaction covers the legacy form as a
               // defense for log streams outside this SDK.
-              GlobalLogger().i('VoiceSdkID :: (redacted)');
+              GlobalLogger(
+                onReport: callReportV2Owner.consoleLog,
+              ).i('VoiceSdkID :: (redacted)');
               _pushMetaData = PushMetaData(
                 callerNumber: null,
                 callerName: null,
                 voiceSdkId: clientReadyMessage.voiceSdkId,
               );
+              callReportV2Owner.signalingContext(
+                _connectionGeneration,
+                voiceSdkId,
+                _v2ServerSessionId,
+              );
             } else {
-              GlobalLogger().e('VoiceSdkID not found');
+              GlobalLogger(
+                onReport: callReportV2Owner.consoleLog,
+              ).e('VoiceSdkID not found');
             }
-            GlobalLogger().i(
-              'Received WebSocket message - Contains Method :: $messageJson',
-            );
+            GlobalLogger(
+              onReport: callReportV2Owner.consoleLog,
+            ).i('Received WebSocket message - Contains Method :: $messageJson');
             switch (messageJson['method']) {
               case SocketMethod.ping:
                 {
@@ -3951,8 +6125,14 @@ class TelnyxClient {
                 }
               case SocketMethod.clientReady:
                 {
+                  // The V2 client_ready fact is reported on the REGED gateway
+                  // answer (like JS/native), after that frame was mirrored, so
+                  // the shared core reports its params (call_report_id,
+                  // gateway_state, server_result).
                   if (gatewayState != GatewayState.reged) {
-                    GlobalLogger().i('Retrieving Gateway state...');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('Retrieving Gateway state...');
                     if (_waitingForReg) {
                       _requestGatewayStatus();
                       _gatewayResponseTimer = Timer(
@@ -3967,7 +6147,9 @@ class TelnyxClient {
                             }
                             _registrationRetryCounter++;
                           } else {
-                            GlobalLogger().i('GATEWAY REGISTRATION TIMEOUT');
+                            GlobalLogger(
+                              onReport: callReportV2Owner.consoleLog,
+                            ).i('GATEWAY REGISTRATION TIMEOUT');
                             final error = TelnyxSocketError(
                               errorCode:
                                   TelnyxErrorConstants.gatewayTimeoutErrorCode,
@@ -3980,6 +6162,12 @@ class TelnyxClient {
                       );
                     }
                   } else {
+                    // Already REGED (a recovery reconnect keeps the gateway
+                    // registration): this notification is the session's
+                    // ready point, so V2 reports it here and polls the
+                    // gateway for observation only.
+                    callReportV2Owner.clientReady();
+                    _requestGatewayObservation();
                     final message = TelnyxMessage(
                       socketMethod: SocketMethod.clientReady,
                       message: clientReadyMessage,
@@ -3990,7 +6178,9 @@ class TelnyxClient {
                 }
               case SocketMethod.invite:
                 {
-                  GlobalLogger().i('INCOMING INVITATION :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('INCOMING INVITATION :: $messageJson');
                   final ReceivedMessage invite = ReceivedMessage.fromJson(
                     messageJson,
                   );
@@ -4000,8 +6190,15 @@ class TelnyxClient {
                   );
 
                   final Call offerCall = _createCall()
+                    ..reportingCallerName = invite.inviteParams?.callerIdName
+                    ..reportingCallerNumber =
+                        invite.inviteParams?.callerIdNumber
+                    ..reportingDestinationNumber =
+                        invite.inviteParams?.calleeIdNumber
                     ..callId = invite.inviteParams?.callID;
                   updateCall(offerCall);
+                  // JS parity: the inbound call's state path starts at new.
+                  offerCall.callReportV2Binding?.created();
 
                   // Register the incoming call with CallManager so the app can
                   // query callManager.hasActiveCall to decide how to handle it.
@@ -4010,10 +6207,7 @@ class TelnyxClient {
                   // Mark invite received for latency tracking
                   if (offerCall.callId != null) {
                     latencyTracker
-                      ..startCallTracking(
-                        offerCall.callId!,
-                        isOutbound: false,
-                      )
+                      ..startCallTracking(offerCall.callId!, isOutbound: false)
                       ..markInviteReceived(offerCall.callId!);
                   }
 
@@ -4026,6 +6220,8 @@ class TelnyxClient {
                   } else {
                     // Cancel the pending answer timeout since INVITE arrived
                     _cancelPendingAnswerTimeout();
+
+                    _observePushAttachmentArrival(invite.inviteParams?.callID);
 
                     // Auto-answer from push notification
                     if (callManager.hasActiveCall) {
@@ -4061,7 +6257,9 @@ class TelnyxClient {
                 }
               case SocketMethod.attach:
                 {
-                  GlobalLogger().i('ATTACH RECEIVED :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('ATTACH RECEIVED :: $messageJson');
                   final ReceivedMessage invite = ReceivedMessage.fromJson(
                     messageJson,
                   );
@@ -4071,6 +6269,7 @@ class TelnyxClient {
                   );
 
                   final attachCallId = invite.inviteParams?.callID;
+                  _observePushAttachmentArrival(attachCallId);
                   // Preserve speakerphone state from existing call before reconnection
                   final existingCall = calls[attachCallId];
                   // Mobile flutter_webrtc commonly omits the non-standard ICE
@@ -4087,13 +6286,13 @@ class TelnyxClient {
                               ?.peerConnection?.shouldForceRelayForRecovery ??
                           false);
                   if (forceRelayCandidateForRecovery) {
-                    GlobalLogger().w(
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog).w(
                       'ATTACH :: forcing relay-only ICE for stalled VPN media path on $attachCallId',
                     );
                   }
                   final bool wasSpeakerPhoneEnabled =
                       existingCall?.speakerPhone ?? false;
-                  GlobalLogger().i(
+                  GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                     'ATTACH :: Preserving speakerphone state: $wasSpeakerPhoneEnabled',
                   );
 
@@ -4114,6 +6313,11 @@ class TelnyxClient {
 
                   //play ringtone for web
                   final Call offerCall = _createCall()
+                    ..reportingCallerName = invite.inviteParams?.callerIdName
+                    ..reportingCallerNumber =
+                        invite.inviteParams?.callerIdNumber
+                    ..reportingDestinationNumber =
+                        invite.inviteParams?.calleeIdNumber
                     ..callId = invite.inviteParams?.callID
                     ..recoveredCallId = existingCall?.callId
                     ..telnyxSessionId = existingCall?.telnyxSessionId
@@ -4122,6 +6326,9 @@ class TelnyxClient {
                     ..speakerPhone =
                         wasSpeakerPhoneEnabled; // Preserve the state
                   updateCall(offerCall);
+                  // The reattached leg keeps the identifiers the original
+                  // call learned from signaling.
+                  offerCall.reportV2Identifiers();
 
                   // The backend re-attached this call. Resolve a pending
                   // recovery reattach, then retire the replaced
@@ -4151,16 +6358,18 @@ class TelnyxClient {
                 }
               case SocketMethod.media:
                 {
-                  GlobalLogger().i('MEDIA RECEIVED :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('MEDIA RECEIVED :: $messageJson');
                   final ReceivedMessage mediaReceived =
                       ReceivedMessage.fromJson(messageJson);
                   if (mediaReceived.inviteParams?.sdp != null) {
                     final Call? mediaCall =
                         calls[mediaReceived.inviteParams?.callID];
                     if (mediaCall == null) {
-                      GlobalLogger().d(
-                        'Error : Call  is null from Media Message',
-                      );
+                      GlobalLogger(
+                        onReport: callReportV2Owner.consoleLog,
+                      ).d('Error : Call  is null from Media Message');
                       _sendNoCallError();
                       return;
                     }
@@ -4169,22 +6378,26 @@ class TelnyxClient {
                     );
                     _earlySDP = true;
                   } else {
-                    GlobalLogger().d('No SDP contained within Media Message');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).d('No SDP contained within Media Message');
                   }
                   break;
                 }
               case SocketMethod.answer:
                 {
-                  GlobalLogger().i('INVITATION ANSWERED :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('INVITATION ANSWERED :: $messageJson');
                   final ReceivedMessage inviteAnswer = ReceivedMessage.fromJson(
                     messageJson,
                   );
                   final Call? answerCall =
                       calls[inviteAnswer.inviteParams?.callID];
                   if (answerCall == null) {
-                    GlobalLogger().d(
-                      'Error : Call  is null from Answer Message',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).d('Error : Call  is null from Answer Message');
                     _sendNoCallError();
                     return;
                   }
@@ -4193,7 +6406,7 @@ class TelnyxClient {
                   if (inviteAnswer.inviteParams?.telnyxCallControlId != null) {
                     answerCall.telnyxCallControlId =
                         inviteAnswer.inviteParams?.telnyxCallControlId;
-                    GlobalLogger().d(
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog).d(
                       'Telnyx Call Control ID :: ${answerCall.telnyxCallControlId}',
                     );
                   }
@@ -4205,6 +6418,7 @@ class TelnyxClient {
                             .inviteParams?.variables?.freeSWITCHSwitchname ??
                         inviteAnswer
                             .inviteParams?.variables?.freeSWITCHHostname;
+                  answerCall.reportV2Identifiers();
                   answerCall.peerConnection?.setResolvedCallReportConnection(
                     dc: answerCall.resolvedDatacenter,
                   );
@@ -4239,7 +6453,7 @@ class TelnyxClient {
                   } else if (_earlySDP) {
                     onSocketMessageReceived(message);
                   } else {
-                    GlobalLogger().d(
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog).d(
                       'No SDP provided for Answer or Media, cannot initialize call',
                     );
                     answerCall.endCall();
@@ -4250,7 +6464,9 @@ class TelnyxClient {
                 }
               case SocketMethod.bye:
                 {
-                  GlobalLogger().i('BYE RECEIVED :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('BYE RECEIVED :: $messageJson');
 
                   // Parse the bye message to extract termination details
                   // Try to parse as ReceiveByeMessage first to get detailed termination info
@@ -4269,12 +6485,14 @@ class TelnyxClient {
                         sipReason: byeMessage.params?.sipReason,
                       );
 
-                      GlobalLogger().d(
-                        'Call termination reason: $terminationReason',
-                      );
+                      GlobalLogger(
+                        onReport: callReportV2Owner.consoleLog,
+                      ).d('Call termination reason: $terminationReason');
                     }
                   } catch (e) {
-                    GlobalLogger().e('Error parsing bye message: $e');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).e('Error parsing bye message: $e');
                   }
 
                   // Fall back to ReceivedMessage if ReceiveByeMessage parsing failed
@@ -4286,7 +6504,9 @@ class TelnyxClient {
 
                   final Call? byeCall = calls[callId];
                   if (byeCall == null) {
-                    GlobalLogger().d('Error: Call is null from Bye Message');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).d('Error: Call is null from Bye Message');
                     _sendNoCallError();
                     return;
                   }
@@ -4297,7 +6517,12 @@ class TelnyxClient {
                   );
                   onSocketMessageReceived(message);
 
+                  // The SIP Call-ID travels only when the BYE carried one
+                  // (never invented); queued before the call_ended fact.
+                  byeCall
+                      .reportV2SipCallIdFromBye(byeMessage?.params?.sipCallId);
                   byeCall.stopAudio();
+                  byeCall.markRemoteHangupForReporting(terminationReason);
                   byeCall.peerConnection?.closeSession();
 
                   // Update call state with termination reason
@@ -4322,15 +6547,17 @@ class TelnyxClient {
                 }
               case SocketMethod.ringing:
                 {
-                  GlobalLogger().i('RINGING RECEIVED :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('RINGING RECEIVED :: $messageJson');
                   final ReceivedMessage ringing = ReceivedMessage.fromJson(
                     messageJson,
                   );
                   final Call? ringingCall = calls[ringing.inviteParams?.callID];
                   if (ringingCall == null) {
-                    GlobalLogger().d(
-                      'Error : Call  is null from Ringing Message',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).d('Error : Call  is null from Ringing Message');
                     _sendNoCallError();
                     return;
                   }
@@ -4352,12 +6579,12 @@ class TelnyxClient {
                   final String jsonRingingAckMessage = jsonEncode(
                     ringingAckMessage,
                   );
-                  GlobalLogger().i(
+                  GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                     'Sending ringing acknowledgement: $jsonRingingAckMessage',
                   );
                   txSocket.send(jsonRingingAckMessage);
 
-                  GlobalLogger().i(
+                  GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
                     'Telnyx Leg ID :: ${ringing.inviteParams?.telnyxLegId.toString()}',
                   );
                   ringingCall
@@ -4366,6 +6593,7 @@ class TelnyxClient {
                     ..resolvedDatacenter ??=
                         ringing.inviteParams?.variables?.freeSWITCHSwitchname ??
                             ringing.inviteParams?.variables?.freeSWITCHHostname;
+                  ringingCall.reportV2Identifiers();
                   ringingCall.peerConnection?.setResolvedCallReportConnection(
                     dc: ringingCall.resolvedDatacenter,
                   );
@@ -4386,7 +6614,9 @@ class TelnyxClient {
                 }
               case SocketMethod.aiConversation:
                 {
-                  GlobalLogger().i('AI CONVERSATION RECEIVED :: $messageJson');
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('AI CONVERSATION RECEIVED :: $messageJson');
                   final ReceivedMessage aiConversation =
                       ReceivedMessage.fromJson(messageJson);
 
@@ -4395,7 +6625,9 @@ class TelnyxClient {
                       null) {
                     _currentWidgetSettings =
                         aiConversation.aiConversationParams!.widgetSettings;
-                    GlobalLogger().i('Widget settings updated');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).i('Widget settings updated');
                   }
 
                   // Process message for transcript extraction
@@ -4412,9 +6644,9 @@ class TelnyxClient {
                 }
               case SocketMethod.candidate:
                 {
-                  GlobalLogger().i(
-                    'TRICKLE ICE CANDIDATE RECEIVED :: $messageJson',
-                  );
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('TRICKLE ICE CANDIDATE RECEIVED :: $messageJson');
                   final Map<String, dynamic> candidateData = jsonDecode(
                     data.toString(),
                   );
@@ -4422,13 +6654,15 @@ class TelnyxClient {
                   // Extract params from the candidate data
                   final Map<String, dynamic>? params = candidateData['params'];
                   if (params == null) {
-                    GlobalLogger().w('Candidate message missing params');
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).w('Candidate message missing params');
                     break;
                   }
 
                   // Validate required fields
                   if (!CandidateUtils.hasRequiredCandidateFields(params)) {
-                    GlobalLogger().w(
+                    GlobalLogger(onReport: callReportV2Owner.consoleLog).w(
                       'Candidate message missing required fields (candidate, sdpMid, or sdpMLineIndex)',
                     );
                     break;
@@ -4438,9 +6672,9 @@ class TelnyxClient {
                   final String? callId =
                       CandidateUtils.extractCallIdFromCandidate(params);
                   if (callId == null) {
-                    GlobalLogger().w(
-                      'Could not extract call ID from candidate message',
-                    );
+                    GlobalLogger(
+                      onReport: callReportV2Owner.consoleLog,
+                    ).w('Could not extract call ID from candidate message');
                     break;
                   }
 
@@ -4464,9 +6698,9 @@ class TelnyxClient {
                 }
               case SocketMethod.endOfCandidates:
                 {
-                  GlobalLogger().i(
-                    'END OF CANDIDATES RECEIVED :: $messageJson',
-                  );
+                  GlobalLogger(
+                    onReport: callReportV2Owner.consoleLog,
+                  ).i('END OF CANDIDATES RECEIVED :: $messageJson');
                   final Map<String, dynamic> endData = jsonDecode(
                     data.toString(),
                   );
@@ -4479,26 +6713,32 @@ class TelnyxClient {
                     // Find the call and signal end of candidates
                     final Call? call = calls[callId];
                     if (call != null) {
-                      GlobalLogger().i(
-                        'End of candidates signaled for call: $callId',
-                      );
+                      GlobalLogger(
+                        onReport: callReportV2Owner.consoleLog,
+                      ).i('End of candidates signaled for call: $callId');
                     } else {
-                      GlobalLogger().w(
-                        'Received endOfCandidates for unknown call: $callId',
-                      );
+                      GlobalLogger(
+                        onReport: callReportV2Owner.consoleLog,
+                      ).w('Received endOfCandidates for unknown call: $callId');
                     }
                   }
                   break;
                 }
             }
           } else {
-            GlobalLogger().i('Received and ignored empty packet');
+            GlobalLogger(
+              onReport: callReportV2Owner.consoleLog,
+            ).i('Received and ignored empty packet');
           }
         } catch (e) {
-          GlobalLogger().e('Error parsing JSON: $e');
+          GlobalLogger(
+            onReport: callReportV2Owner.consoleLog,
+          ).e('Error parsing JSON: $e');
         }
       } else {
-        GlobalLogger().i('Received and ignored empty packet');
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).i('Received and ignored empty packet');
       }
     }
   }
@@ -4608,10 +6848,9 @@ class TelnyxClient {
 
   void _requestGatewayStatus() {
     if (_waitingForReg) {
-      const uuid = Uuid();
       final gatewayRequestParams = GatewayRequestStateParams();
       final gatewayRequestMessage = GatewayRequestMessage(
-        id: uuid.toString(),
+        id: const Uuid().v4(),
         method: SocketMethod.gatewayState,
         params: gatewayRequestParams,
         jsonrpc: JsonRPCConstant.jsonrpc,
@@ -4623,6 +6862,32 @@ class TelnyxClient {
 
       txSocket.send(jsonGatewayRequestMessage);
     }
+  }
+
+  /// The outstanding observation-only gateway poll sent by
+  /// [_requestGatewayObservation].
+  String? _v2ObservedGatewayRpcId;
+
+  /// JS parity (VertoHandler ClientReady -> _checkGateway; native
+  /// requestGatewayObservation): every client_ready, a reconnect's included,
+  /// polls gatewayState, so a reconnect during a call reports
+  /// gateway_check_started/succeeded and gateway_state on that call.
+  /// Observation only, and only while call reporting is on: the answer never
+  /// touches registration, timers or errors.
+  void _requestGatewayObservation() {
+    if (!callReportV2Owner.enabled) return;
+    final id = const Uuid().v4();
+    _v2ObservedGatewayRpcId = id;
+    txSocket.send(
+      jsonEncode(
+        GatewayRequestMessage(
+          id: id,
+          method: SocketMethod.gatewayState,
+          params: GatewayRequestStateParams(),
+          jsonrpc: JsonRPCConstant.jsonrpc,
+        ),
+      ),
+    );
   }
 
   void _invalidateGatewayResponseTimer() {
@@ -4652,9 +6917,9 @@ class TelnyxClient {
 
     // Check if autoReconnect is enabled
     if (!_autoReconnectLogin) {
-      GlobalLogger().i(
-        'AutoReconnect is disabled, not attempting reconnection',
-      );
+      GlobalLogger(
+        onReport: callReportV2Owner.consoleLog,
+      ).i('AutoReconnect is disabled, not attempting reconnection');
       final error = TelnyxSocketError(
         errorCode: TelnyxErrorConstants.gatewayFailedErrorCode,
         errorMessage: 'AutoReconnect is disabled',
@@ -4665,7 +6930,7 @@ class TelnyxClient {
 
     // Check if we've exceeded the retry limit
     if (_connectRetryCounter >= Constants.retryConnectTime) {
-      GlobalLogger().e(
+      GlobalLogger(onReport: callReportV2Owner.consoleLog).e(
         'Maximum reconnection attempts reached ($_connectRetryCounter/${Constants.retryConnectTime})',
       );
       final error = TelnyxSocketError(
@@ -4681,7 +6946,7 @@ class TelnyxClient {
       return;
     }
 
-    GlobalLogger().i(
+    GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
       'Attempting reconnection $_connectRetryCounter/${Constants.retryConnectTime} (autoReconnect: $_autoReconnectLogin)',
     );
 
@@ -4689,33 +6954,30 @@ class TelnyxClient {
     // Use exponential backoff: base delay * (2 ^ retry_count)
     final delayMs =
         Constants.reconnectTimer * (1 << (_connectRetryCounter - 1));
-    _scheduleConnectionTimer(
-      Duration(milliseconds: delayMs),
-      () {
-        if (_storedCredentialConfig != null) {
-          GlobalLogger().i(
-            'Attempting reconnection with credential config (attempt $_connectRetryCounter)',
-          );
-          // Use the existing _reconnectToSocket method for consistency
-          _reconnectToSocket();
-        } else if (_storedTokenConfig != null) {
-          GlobalLogger().i(
-            'Attempting reconnection with token config (attempt $_connectRetryCounter)',
-          );
-          // Use the existing _reconnectToSocket method for consistency
-          _reconnectToSocket();
-        } else {
-          GlobalLogger()
-              .e('No stored configuration available for reconnection');
-          final error = TelnyxSocketError(
-            errorCode: TelnyxErrorConstants.gatewayFailedErrorCode,
-            errorMessage: 'No stored configuration available for reconnection',
-          );
-          onSocketErrorReceived(error);
-        }
-      },
-      generation: connectionGeneration,
-    );
+    _scheduleConnectionTimer(Duration(milliseconds: delayMs), () {
+      if (_storedCredentialConfig != null) {
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
+          'Attempting reconnection with credential config (attempt $_connectRetryCounter)',
+        );
+        // Use the existing _reconnectToSocket method for consistency
+        _reconnectToSocket();
+      } else if (_storedTokenConfig != null) {
+        GlobalLogger(onReport: callReportV2Owner.consoleLog).i(
+          'Attempting reconnection with token config (attempt $_connectRetryCounter)',
+        );
+        // Use the existing _reconnectToSocket method for consistency
+        _reconnectToSocket();
+      } else {
+        GlobalLogger(
+          onReport: callReportV2Owner.consoleLog,
+        ).e('No stored configuration available for reconnection');
+        final error = TelnyxSocketError(
+          errorCode: TelnyxErrorConstants.gatewayFailedErrorCode,
+          errorMessage: 'No stored configuration available for reconnection',
+        );
+        onSocketErrorReceived(error);
+      }
+    }, generation: connectionGeneration);
   }
 
   /// Gets the current socket connection metrics

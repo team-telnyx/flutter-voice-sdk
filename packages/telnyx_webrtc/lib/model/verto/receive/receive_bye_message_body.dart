@@ -49,7 +49,12 @@ class ReceiveByeParams {
     sipCallId = json['sip_call_id'];
     sipCode = json['sipCode'];
     causeCode = json['causeCode'];
-    cause = CauseCode.getCauseFromCode(causeCode);
+    // The server's cause travels verbatim when present (JS parity); the
+    // Q.850-derived name is only the fallback.
+    final wireCause = json['cause'];
+    cause = wireCause is String && wireCause.isNotEmpty
+        ? wireCause
+        : CauseCode.getCauseFromCode(causeCode);
     sipReason = json['sipReason'];
   }
 

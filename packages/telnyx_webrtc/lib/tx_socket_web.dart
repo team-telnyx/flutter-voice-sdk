@@ -1,3 +1,4 @@
+import 'package:telnyx_webrtc/utils/call_report_v2.dart';
 // ignore: avoid_web_libraries_in_flutter
 import 'dart:html';
 
@@ -22,6 +23,7 @@ class TxSocket with TxSocketPingMetricsMixin {
   }
 
   String hostAddress;
+  CallReportV2Owner? callReportV2Owner;
 
   WebSocket? _socket;
   late OnOpenCallback onOpen;
@@ -94,11 +96,11 @@ class TxSocket with TxSocketPingMetricsMixin {
     final socket = _socket;
     if (socket != null && socket.readyState == WebSocket.OPEN) {
       socket.send(data);
-      GlobalLogger().i(
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).i(
         'TxSocket :: Send : ${LogRedactor.redact(data?.toString() ?? '').trim()}',
       );
     } else {
-      GlobalLogger().d(
+      GlobalLogger(onReport: callReportV2Owner?.consoleLog).d(
         'WebSocket not connected, '
         'message ${LogRedactor.redact(data?.toString() ?? '')} not sent',
       );

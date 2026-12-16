@@ -173,8 +173,18 @@ class WebRTCStatsReporter {
   }
 
   Future<void> _setupPeerEventHandlers() async {
+    // flutter_webrtc keeps ONE callback per event: chain the SDK's own
+    // handlers (call state, ICE recovery, V2 peer states and timings) instead
+    // of replacing them when debug stats start.
+    final previousAddStream = peerConnection.onAddStream;
+    final previousRenegotiationNeeded = peerConnection.onRenegotiationNeeded;
+    final previousIceCandidate = peerConnection.onIceCandidate;
+    final previousSignalingState = peerConnection.onSignalingState;
+    final previousIceConnectionState = peerConnection.onIceConnectionState;
+    final previousIceGatheringState = peerConnection.onIceGatheringState;
     peerConnection
       ..onAddStream = (MediaStream stream) {
+        previousAddStream?.call(stream);
         final streamData = {
           'streamId': stream.id,
           'audioTracks': stream.getAudioTracks().map((track) {
@@ -191,6 +201,7 @@ class WebRTCStatsReporter {
         );
       }
       ..onRenegotiationNeeded = () {
+        previousRenegotiationNeeded?.call();
         _sendDebugReportData(
           event: WebRTCStatsEvent.onNegotiationNeeded,
           tag: WebRTCStatsTag.connection,
@@ -198,6 +209,7 @@ class WebRTCStatsReporter {
         );
       }
       ..onIceCandidate = (RTCIceCandidate candidate) {
+        previousIceCandidate?.call(candidate);
         final candidateData = {
           'candidate': candidate.candidate,
           'sdpMLineIndex': candidate.sdpMLineIndex,
@@ -213,6 +225,7 @@ class WebRTCStatsReporter {
         );
       }
       ..onSignalingState = (RTCSignalingState signalingState) async {
+        previousSignalingState?.call(signalingState);
         RTCSessionDescription? localSdp;
         RTCSessionDescription? remoteSdp;
 
@@ -247,6 +260,7 @@ class WebRTCStatsReporter {
         );
       }
       ..onIceConnectionState = (RTCIceConnectionState iceConnectionState) {
+        previousIceConnectionState?.call(iceConnectionState);
         _sendDebugReportData(
           event: WebRTCStatsEvent.onIceConnectionStateChange,
           tag: WebRTCStatsTag.connection,
@@ -257,6 +271,7 @@ class WebRTCStatsReporter {
         );
       }
       ..onIceGatheringState = (RTCIceGatheringState iceGatheringState) {
+        previousIceGatheringState?.call(iceGatheringState);
         _sendDebugReportData(
           event: WebRTCStatsEvent.onIceGatheringStateChange,
           tag: WebRTCStatsTag.connection,

@@ -30,6 +30,7 @@ class LoginMessage {
 }
 
 class LoginParams {
+  String? sdkInstanceId;
   String? login;
   String? loginToken;
   Map<String, String>? loginParams;
@@ -41,6 +42,7 @@ class LoginParams {
   String? mobileSdkVersion;
 
   LoginParams({
+    this.sdkInstanceId,
     this.login,
     this.loginToken,
     this.loginParams,
@@ -53,6 +55,7 @@ class LoginParams {
   });
 
   LoginParams.fromJson(Map<String, dynamic> json) {
+    sdkInstanceId = json['sdk_instance_id'];
     login = json['login'];
     loginToken = json['login_token'];
 
@@ -72,6 +75,7 @@ class LoginParams {
 
   Map<String, dynamic> toJson() {
     final Map<String, dynamic> data = <String, dynamic>{};
+    if (sdkInstanceId != null) data['sdk_instance_id'] = sdkInstanceId;
     data['login'] = login;
     if (loginToken != null) {
       data['login_token'] = loginToken;

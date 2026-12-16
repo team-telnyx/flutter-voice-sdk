@@ -7,7 +7,18 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// legacy SharedPreferences keys so existing entries migrate cleanly.
 class SecureCredentialStore {
   SecureCredentialStore({FlutterSecureStorage? storage})
-    : _storage = storage ?? const FlutterSecureStorage();
+    : _storage = storage ?? defaultStorage;
+
+  /// Production storage. On Android it MUST use the same mode as the Telnyx
+  /// SDK's reconnect-identity store (EncryptedSharedPreferences):
+  /// flutter_secure_storage keeps one native store per process, and an SDK
+  /// call with encryptedSharedPreferences=true migrates entries written
+  /// without it out of reach of non-encrypted reads, so the saved password
+  /// read back as missing after the first SDK login. Existing entries written
+  /// in the old mode are migrated by the plugin on first access.
+  static const FlutterSecureStorage defaultStorage = FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+  );
 
   /// SIP token used for token-based logins.
   static const String tokenKey = 'token';

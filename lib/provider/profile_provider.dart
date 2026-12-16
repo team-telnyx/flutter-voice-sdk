@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,21 @@ class ProfileProvider with ChangeNotifier {
 
   List<Profile> get profiles => _profiles;
   Profile? get selectedProfile => _selectedProfile;
+
+  /// SharedPreferences key holding the persisted development-environment
+  /// flag. Public so other isolates (background push handlers) read the
+  /// same source of truth as the UI footer.
+  static const String isDevEnvironmentPrefsKey = _isDevEnvironmentKey;
+
+  /// Completes once [_loadProfiles] has finished reading persisted state.
+  /// Connect paths must await this before opening a socket so the persisted
+  /// environment flag is authoritative when the host is chosen.
+  Future<void> get ready => _readyCompleter.future;
+
+  /// Whether persisted state has been loaded.
+  bool get isLoaded => _readyCompleter.isCompleted;
+
+  final Completer<void> _readyCompleter = Completer<void>();
 
   /// Completes when the initial profile load (and the one-time legacy
   /// plaintext migration) finishes. Production code relies on
@@ -56,6 +72,10 @@ class ProfileProvider with ChangeNotifier {
     // Restore environment setting
     _isDevEnvironment = prefs.getBool(_isDevEnvironmentKey) ?? false;
 
+    // Unblock gated connect paths before updating listeners.
+    if (!_readyCompleter.isCompleted) {
+      _readyCompleter.complete();
+    }
     notifyListeners();
   }
 

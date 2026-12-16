@@ -104,7 +104,8 @@ class QualityWarningMonitor {
       if (mos < _mosThreshold) {
         _lowMosBreaches++;
         if (_lowMosBreaches >= _consecutiveBreachesRequired) {
-          _emit(SdkWarningCode.lowMos);
+          _emit(SdkWarningCode.lowMos,
+              metric: 'mos', value: mos, threshold: _mosThreshold);
         }
       } else {
         _lowMosBreaches = 0;
@@ -115,7 +116,8 @@ class QualityWarningMonitor {
     if (rtt != null && rtt > _rttThreshold) {
       _highRttBreaches++;
       if (_highRttBreaches >= _consecutiveBreachesRequired) {
-        _emit(SdkWarningCode.highRtt);
+        _emit(SdkWarningCode.highRtt,
+            metric: 'rtt_s', value: rtt, threshold: _rttThreshold);
       }
     } else {
       _highRttBreaches = 0;
@@ -125,7 +127,8 @@ class QualityWarningMonitor {
     if (jitter != null && jitter > _jitterThreshold) {
       _highJitterBreaches++;
       if (_highJitterBreaches >= _consecutiveBreachesRequired) {
-        _emit(SdkWarningCode.highJitter);
+        _emit(SdkWarningCode.highJitter,
+            metric: 'jitter_ms', value: jitter, threshold: _jitterThreshold);
       }
     } else {
       _highJitterBreaches = 0;
@@ -142,7 +145,10 @@ class QualityWarningMonitor {
           if (lossRate > _packetLossThreshold) {
             _highPacketLossBreaches++;
             if (_highPacketLossBreaches >= _consecutiveBreachesRequired) {
-              _emit(SdkWarningCode.highPacketLoss);
+              _emit(SdkWarningCode.highPacketLoss,
+                  metric: 'packet_loss_ratio',
+                  value: lossRate,
+                  threshold: _packetLossThreshold);
             }
           } else {
             _highPacketLossBreaches = 0;
@@ -166,13 +172,19 @@ class QualityWarningMonitor {
           // Pre-confirmation: 3 consecutive intervals
           _lowLocalAudioBreaches++;
           if (_lowLocalAudioBreaches >= _consecutiveBreachesRequired) {
-            _emit(SdkWarningCode.lowLocalAudio);
+            _emit(SdkWarningCode.lowLocalAudio,
+                metric: 'audio_level',
+                value: outboundLevel,
+                threshold: _audioLevelThreshold);
           }
         } else {
           // Post-confirmation: 30s continuous silence
           _postConfirmSilenceCount++;
           if (_postConfirmSilenceCount >= _postConfirmSilenceIntervals) {
-            _emit(SdkWarningCode.lowLocalAudio);
+            _emit(SdkWarningCode.lowLocalAudio,
+                metric: 'audio_level',
+                value: outboundLevel,
+                threshold: _audioLevelThreshold);
           }
         }
       }
@@ -193,7 +205,10 @@ class QualityWarningMonitor {
         // Post-confirmation: sustained silence after audio was flowing.
         _postConfirmInboundSilenceCount++;
         if (_postConfirmInboundSilenceCount >= _postConfirmSilenceIntervals) {
-          _emit(SdkWarningCode.lowInboundAudio);
+          _emit(SdkWarningCode.lowInboundAudio,
+              metric: 'audio_level',
+              value: inboundLevel,
+              threshold: _audioLevelThreshold);
         }
       }
     }
@@ -206,7 +221,8 @@ class QualityWarningMonitor {
         if (delta == 0) {
           _lowBytesReceivedBreaches++;
           if (_lowBytesReceivedBreaches >= _consecutiveBreachesRequired) {
-            _emit(SdkWarningCode.lowBytesReceived);
+            _emit(SdkWarningCode.lowBytesReceived,
+                metric: 'bytes_received_delta', value: 0, threshold: 0);
           }
         } else {
           _lowBytesReceivedBreaches = 0;
@@ -223,7 +239,8 @@ class QualityWarningMonitor {
         if (delta == 0) {
           _lowBytesSentBreaches++;
           if (_lowBytesSentBreaches >= _consecutiveBreachesRequired) {
-            _emit(SdkWarningCode.lowBytesSent);
+            _emit(SdkWarningCode.lowBytesSent,
+                metric: 'bytes_sent_delta', value: 0, threshold: 0);
           }
         } else {
           _lowBytesSentBreaches = 0;
@@ -267,10 +284,13 @@ class QualityWarningMonitor {
     }
   }
 
-  /// Emit a warning, respecting the throttle window.
+  /// Emit a warning, respecting the throttle window. When the detector
+  /// measured the breaching value, the measurement travels on the warning
+  /// context as `metric`/`value`/`threshold` so V2 call_warning reports it
+  /// like the JS CallReportCollector.
   ///
   /// Returns `true` if the warning was emitted, `false` if throttled.
-  bool _emit(int code) {
+  bool _emit(int code, {String? metric, double? value, double? threshold}) {
     final since = _intervalsSinceEmission[code];
     if (since != null && since < _throttleIntervalCount) {
       return false; // throttled
@@ -281,6 +301,13 @@ class QualityWarningMonitor {
       code,
       callId: callId,
       sessionId: sessionId,
+      context: (metric != null)
+          ? {
+              'metric': metric,
+              if (value != null) 'value': value,
+              if (threshold != null) 'threshold': threshold,
+            }
+          : null,
     );
     onWarning?.call(warning);
     return true;

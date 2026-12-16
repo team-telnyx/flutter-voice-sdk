@@ -6,6 +6,7 @@ import 'package:flutter_callkit_incoming/entities/ios_params.dart';
 import 'package:flutter_callkit_incoming/entities/notification_params.dart';
 import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:telnyx_flutter_webrtc/utils/background_detector.dart';
+import 'package:telnyx_flutter_webrtc/utils/config_helper.dart';
 import 'package:uuid/uuid.dart';
 import 'package:logger/logger.dart';
 import 'package:telnyx_webrtc/model/push_notification.dart';
@@ -245,6 +246,7 @@ class NotificationService {
       logger.i(
         'NotificationService.showMissedCallNotification: Ending potentially active incoming CallKit UI for ID: $telnyxCallId',
       );
+      await ConfigHelper.markProgrammaticCallKitEnd(telnyxCallId);
       await FlutterCallkitIncoming.endCall(telnyxCallId);
       logger.i(
         'NotificationService.showMissedCallNotification: endCall sent for ID: $telnyxCallId',
